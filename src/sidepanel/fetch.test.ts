@@ -31,24 +31,21 @@ function mockFetch(stream: ReadableStream<Uint8Array>, headers: Record<string, s
 afterEach(() => vi.unstubAllGlobals());
 
 describe('fetchBlob', () => {
-  it('returns the whole body in order and reports progress', async () => {
+  it('returns a body shorter than maxBytes whole and in order', async () => {
     const MB = 2 ** 20;
-    const b = body(40, MB);
-    mockFetch(b.stream, { 'content-length': String(40 * MB), 'content-type': 'video/mp4' });
-    const seen: number[] = [];
-    const blob = await fetchBlob('https://h/v.mp4', undefined, { onProgress: (r, t) => seen.push(r / t) });
-    expect(blob.size).toBe(40 * MB);
+    const b = body(4, MB);
+    mockFetch(b.stream, { 'content-type': 'video/mp4' });
+    const blob = await fetchBlob('https://h/v.mp4', undefined, 16 * MB);
+    expect(blob.size).toBe(4 * MB);
     expect(blob.type).toBe('video/mp4');
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    for (let i = 0; i < 40; i++) expect(bytes[i * MB]).toBe(i);
-    expect(seen).toHaveLength(40);
-    expect(seen.at(-1)).toBe(1);
+    for (let i = 0; i < 4; i++) expect(bytes[i * MB]).toBe(i);
   });
 
   it('asks for and enforces maxBytes even when the server ignores Range', async () => {
     const b = body(100, 1000);
     const fetchMock = mockFetch(b.stream);
-    const blob = await fetchBlob('https://h/v.mp4', undefined, { maxBytes: 2500 });
+    const blob = await fetchBlob('https://h/v.mp4', undefined, 2500);
     expect((fetchMock.mock.calls[0][1]?.headers as Record<string, string>).Range).toBe('bytes=0-2499');
     expect(blob.size).toBe(3000); // stops at the first chunk boundary past the cap
     expect(b.cancelled()).toBe(true);
@@ -57,7 +54,7 @@ describe('fetchBlob', () => {
 
   it('rejects on an HTTP error', async () => {
     vi.stubGlobal('fetch', async () => new Response('no', { status: 403 }));
-    await expect(fetchBlob('https://h/v.mp4', undefined)).rejects.toThrow('HTTP 403');
+    await expect(fetchBlob('https://h/v.mp4', undefined, 100)).rejects.toThrow('HTTP 403');
   });
 });
 

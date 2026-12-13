@@ -107,7 +107,7 @@ function hlsThumbnail(playlistUrl: string): Promise<string> {
 
 /** Direct file: play the start of it from a blob: URL. */
 async function fileThumbnail(det: Detection): Promise<string> {
-  const blob = await fetchBlob(det.manifestUrl, refererFor(det), { maxBytes: FILE_THUMB_BYTES });
+  const blob = await fetchBlob(det.manifestUrl, refererFor(det), FILE_THUMB_BYTES);
   return captureFrame(({ video, seek }) => {
     const url = URL.createObjectURL(blob);
     video.preload = 'metadata';

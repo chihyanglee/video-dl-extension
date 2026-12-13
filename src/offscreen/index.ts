@@ -1,18 +1,23 @@
 import { parseMedia, type SegmentRef } from '../shared/m3u8';
 import { onMessage, send } from '../shared/messages';
 import { buildSegmentUrls, parseMpd, type DashRep } from '../shared/mpd';
+import { jobDir } from '../shared/jobFiles';
 import type { DownloadJob, JobPhase, JobProgress, JobSource } from '../shared/types';
 import { decryptSegment, importAesKey, parseIv } from './decrypt';
-import { fetchBytes, mapPool } from './fetcher';
-import { muxToMp4, type MuxInput } from './ffmpeg';
+import { fetchBytes } from './fetcher';
+import { muxToMp4 } from './ffmpeg';
 
 // The offscreen document: runs download jobs. It exists only while there is
 // work — the service worker creates it for a job, and it closes itself when
-// its queue drains (which also frees ffmpeg's wasm heap).
+// its queue drains.
 //
-//   job → fetch the tracks (hlsInputs / dashInputs) → muxToMp4 → save
+//   job → fetch the tracks into files (hlsInputs / dashInputs) → muxToMp4 → save
+//
+// Every byte goes through files on disk (shared/jobFiles.ts), never one big
+// buffer: a download can be bigger than the memory Chrome will give a page.
 
 const FETCH_CONCURRENCY = 6;
+const OUTPUT = 'out.mp4';
 
 // --- progress -------------------------------------------------------------
 
@@ -34,29 +39,42 @@ function segmentProgress(job: DownloadJob, from: number, to: number) {
 // --- fetching a track -----------------------------------------------------
 
 /**
- * Fetch `refs` (a few at a time) and join them, in order, into one Blob.
- *
- * The parts are held as byte arrays and become ONE Blob at the end. Making a
- * Blob per part as it arrives would spare this page's heap, but it is not
- * reliable: past ~2 GiB of such Blobs, Chrome 159 hands back unreadable ones
- * (NotReadableError / "network error" on read, on most runs of the `big` E2E
- * case). One Blob from the arrays passed every run.
+ * Fetch `refs` (a few at a time) and write them, in order, into `file` — on
+ * disk, so a track of any size costs only the parts in flight in memory.
  */
-async function fetchParts(
+async function fetchToFile(
   job: DownloadJob,
   refs: SegmentRef[],
+  file: FileSystemFileHandle,
   signal: AbortSignal,
   onProgress: (fetched: number, total: number) => void,
   decrypt: (bytes: Uint8Array, ref: SegmentRef, index: number) => Promise<Uint8Array> = async (b) => b,
-): Promise<Blob> {
-  let fetched = 0;
-  const parts = await mapPool(refs, FETCH_CONCURRENCY, async (ref, i) => {
-    const bytes = await decrypt(await fetchBytes(ref, job.headers, signal), ref, i);
-    signal.throwIfAborted(); // the job ended while this part was in flight
-    onProgress(++fetched, refs.length);
-    return bytes;
-  });
-  return new Blob(parts as BlobPart[]);
+): Promise<void> {
+  const writer = await file.createWritable();
+  try {
+    // Up to FETCH_CONCURRENCY parts in flight, written strictly in order.
+    const inFlight: Promise<Uint8Array>[] = [];
+    let next = 0;
+    const startNext = (): void => {
+      if (next >= refs.length) return;
+      const i = next++;
+      const part = fetchBytes(refs[i], job.headers, signal).then((bytes) => decrypt(bytes, refs[i], i));
+      part.catch(() => void 0); // awaited in turn below; not unhandled meanwhile
+      inFlight.push(part);
+    };
+    while (next < Math.min(FETCH_CONCURRENCY, refs.length)) startNext();
+    for (let written = 1; inFlight.length; written++) {
+      const bytes = await inFlight.shift()!;
+      signal.throwIfAborted();
+      await writer.write(bytes as Uint8Array<ArrayBuffer>);
+      onProgress(written, refs.length);
+      startNext();
+    }
+    await writer.close();
+  } catch (e) {
+    await writer.abort().catch(() => void 0);
+    throw e;
+  }
 }
 
 async function fetchText(job: DownloadJob, url: string, signal: AbortSignal): Promise<string> {
@@ -65,14 +83,16 @@ async function fetchText(job: DownloadJob, url: string, signal: AbortSignal): Pr
 
 // --- HLS ------------------------------------------------------------------
 
-/** One media playlist → one track; `name`'s extension tells ffmpeg the container. */
+/** One media playlist → one track file in `dir`; returns its name, whose
+ *  extension tells ffmpeg the container. */
 async function hlsTrack(
   job: DownloadJob,
   playlistUrl: string,
-  name: string,
+  dir: FileSystemDirectoryHandle,
+  base: string,
   signal: AbortSignal,
   onProgress: (fetched: number, total: number) => void,
-): Promise<MuxInput> {
+): Promise<string> {
   const media = parseMedia(await fetchText(job, playlistUrl, signal), playlistUrl);
   if (!media.endlist) throw new Error('Live stream — not supported');
   if (media.encryption === 'unsupported-drm') throw new Error('DRM-protected — not supported');
@@ -95,27 +115,30 @@ async function hlsTrack(
   // number; that only matters as its IV fallback, and an encrypted init has to
   // carry an explicit IV anyway.
   const init = media.initSegment ? [media.initSegment] : [];
-  const data = await fetchParts(job, [...init, ...media.segments], signal, onProgress, async (bytes, ref, i) => {
+  const name = `${base}.${init.length ? 'mp4' : 'ts'}`;
+  const file = await dir.getFileHandle(name, { create: true });
+  await fetchToFile(job, [...init, ...media.segments], file, signal, onProgress, async (bytes, ref, i) => {
     if (!ref.key) return bytes;
     const sequence = media.mediaSequence + Math.max(0, i - init.length);
     return decryptSegment(await keyFor(ref.key.uri), parseIv(ref.key.iv, sequence), bytes);
   });
-  return { name: `${name}.${init.length ? 'mp4' : 'ts'}`, data };
+  return name;
 }
 
 async function hlsInputs(
   job: DownloadJob,
   source: Extract<JobSource, { type: 'hls' }>,
+  dir: FileSystemDirectoryHandle,
   signal: AbortSignal,
-): Promise<MuxInput[]> {
+): Promise<string[]> {
   // Muxed audio (typical HLS): a single track.
   if (!source.audioPlaylistUrl) {
-    return [await hlsTrack(job, source.mediaPlaylistUrl, 'input', signal, segmentProgress(job, 5, 78))];
+    return [await hlsTrack(job, source.mediaPlaylistUrl, dir, 'input', signal, segmentProgress(job, 5, 78))];
   }
   // Demuxed audio (e.g. X/Twitter): video and audio are separate playlists.
   return [
-    await hlsTrack(job, source.mediaPlaylistUrl, 'video', signal, segmentProgress(job, 5, 55)),
-    await hlsTrack(job, source.audioPlaylistUrl, 'audio', signal, segmentProgress(job, 55, 78)),
+    await hlsTrack(job, source.mediaPlaylistUrl, dir, 'video', signal, segmentProgress(job, 5, 55)),
+    await hlsTrack(job, source.audioPlaylistUrl, dir, 'audio', signal, segmentProgress(job, 55, 78)),
   ];
 }
 
@@ -125,22 +148,26 @@ async function dashTrack(
   job: DownloadJob,
   rep: DashRep,
   durationSec: number,
-  name: string,
+  dir: FileSystemDirectoryHandle,
+  base: string,
   signal: AbortSignal,
   onProgress: (fetched: number, total: number) => void,
-): Promise<MuxInput> {
+): Promise<string> {
   // SegmentTemplate yields whole-file segment URLs (no byte ranges).
   const { initUrl, mediaUrls } = buildSegmentUrls(rep, durationSec);
-  if (!mediaUrls.length) throw new Error(`No ${name} segments resolved`);
+  if (!mediaUrls.length) throw new Error(`No ${base} segments resolved`);
   const refs = [...(initUrl ? [initUrl] : []), ...mediaUrls].map((url) => ({ url }));
-  return { name: `${name}.mp4`, data: await fetchParts(job, refs, signal, onProgress) };
+  const name = `${base}.mp4`;
+  await fetchToFile(job, refs, await dir.getFileHandle(name, { create: true }), signal, onProgress);
+  return name;
 }
 
 async function dashInputs(
   job: DownloadJob,
   source: Extract<JobSource, { type: 'dash' }>,
+  dir: FileSystemDirectoryHandle,
   signal: AbortSignal,
-): Promise<MuxInput[]> {
+): Promise<string[]> {
   const mpd = parseMpd(await fetchText(job, source.mpdUrl, signal), source.mpdUrl);
   if (!mpd.supported) throw new Error(mpd.reason ?? 'Unsupported DASH');
   const video = mpd.video.find((r) => r.id === source.videoRepId) ?? mpd.video[0];
@@ -148,11 +175,11 @@ async function dashInputs(
   const audio = mpd.audio[0]; // best audio (sorted highest bandwidth first)
 
   if (!audio) {
-    return [await dashTrack(job, video, mpd.durationSec, 'input', signal, segmentProgress(job, 5, 78))];
+    return [await dashTrack(job, video, mpd.durationSec, dir, 'input', signal, segmentProgress(job, 5, 78))];
   }
   return [
-    await dashTrack(job, video, mpd.durationSec, 'video', signal, segmentProgress(job, 5, 55)),
-    await dashTrack(job, audio, mpd.durationSec, 'audio', signal, segmentProgress(job, 55, 78)),
+    await dashTrack(job, video, mpd.durationSec, dir, 'video', signal, segmentProgress(job, 5, 55)),
+    await dashTrack(job, audio, mpd.durationSec, dir, 'audio', signal, segmentProgress(job, 55, 78)),
   ];
 }
 
@@ -163,25 +190,30 @@ async function runJob(job: DownloadJob, controller: AbortController): Promise<vo
   try {
     signal.throwIfAborted(); // cancelled while it was queued
     void report(job, 'manifest', { percent: 1 });
+    const dir = await jobDir(job.jobId);
     const inputs =
       job.source.type === 'hls'
-        ? await hlsInputs(job, job.source, signal)
-        : await dashInputs(job, job.source, signal);
+        ? await hlsInputs(job, job.source, dir, signal)
+        : await dashInputs(job, job.source, dir, signal);
 
     void report(job, 'remux', { percent: 80 });
-    const mp4 = await muxToMp4(inputs, signal);
+    await muxToMp4(dir, inputs, OUTPUT, signal);
+    // Free their disk space before Chrome copies the output into Downloads.
+    for (const name of inputs) await dir.removeEntry(name);
 
     void report(job, 'saving', { percent: 95 });
     // Offscreen documents have no chrome.downloads; the service worker (same
-    // origin, so it can resolve our blob: URL) starts the download and replies.
-    const url = URL.createObjectURL(mp4);
+    // origin, so it can resolve our blob: URL) starts the download, and deletes
+    // the job's files once Chrome has copied the MP4 (a File on disk) away.
+    const url = URL.createObjectURL(await (await dir.getFileHandle(OUTPUT)).getFile());
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    const saved = await send({ type: 'OFFSCREEN_SAVE', url, filename: job.filename });
+    const saved = await send({ type: 'SAVE_JOB_OUTPUT', url, filename: job.filename, jobId: job.jobId });
     if (!saved?.ok) throw new Error(saved?.error ?? 'download failed');
 
     await report(job, 'done', { percent: 100 });
   } catch (e) {
-    // Whatever was thrown, a job the user cancelled ends as "cancelled".
+    // Whatever was thrown, a job the user cancelled ends as "cancelled". (The
+    // service worker deletes the job's files when it sees that.)
     const cancelled = signal.aborted;
     // One part failing leaves the others in flight; stop them, or they would
     // report progress for a job that is over.
@@ -191,7 +223,8 @@ async function runJob(job: DownloadJob, controller: AbortController): Promise<vo
 }
 
 // --- job queue ------------------------------------------------------------
-// One ffmpeg instance with fixed FS paths → jobs run one at a time.
+// Jobs run one at a time: in parallel they would only split the bandwidth, and
+// each holds its whole stream on disk.
 
 const controllers = new Map<string, AbortController>(); // queued + running jobs
 let queue: Promise<void> = Promise.resolve();

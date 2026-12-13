@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fileExt } from '../shared/file';
 import { onMessage, send } from '../shared/messages';
-import { refererFor } from '../shared/request';
+import { jobDir, removeJobFiles } from '../shared/jobFiles';
+import { refererFor, withRefererRule } from '../shared/request';
 import {
   isTerminal,
   type Detection,
@@ -11,7 +12,6 @@ import {
   type StreamId,
   type Variant,
 } from '../shared/types';
-import { fetchBlob } from './fetch';
 
 // Downloads as the panel sees them. Two kinds of job share one shape:
 //   • HLS / DASH — run in the offscreen document; we send START_DOWNLOAD and
@@ -37,35 +37,49 @@ function sanitizeFilename(name: string): string {
   return (name || 'video').replace(/[\\/:*?"<>|]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 120);
 }
 
-let jobSeq = 0;
-function newJobId(): string {
-  return `job_${Date.now().toString(36)}_${jobSeq++}`;
-}
 
 /**
- * Download a direct file. We fetch it ourselves instead of handing the URL to
- * chrome.downloads: many CDNs gate the file behind a Referer check, the
- * download manager doesn't send the page's Referer, and it would save the 403
- * error page as a broken .mp4.
+ * Download a direct file: fetch it with the page's Referer and stream it to a
+ * file on disk (shared/jobFiles.ts), which the service worker then has Chrome
+ * copy into Downloads. Not chrome.downloads on the URL itself: many CDNs check
+ * the Referer, and no declarativeNetRequest rule applies to the download
+ * manager's requests (measured in Chrome 159), so it would get a 403.
  */
 async function saveFile(
   det: Detection,
+  jobId: string,
   filename: string,
   signal: AbortSignal,
   onPercent: (percent: number) => void,
 ): Promise<void> {
-  let last = -1;
-  const blob = await fetchBlob(det.manifestUrl, refererFor(det), {
-    signal,
-    onProgress: (received, total) => {
-      const percent = total ? Math.round((received / total) * 100) : 0;
-      if (percent !== last) onPercent((last = percent));
-    },
-  });
-  const url = URL.createObjectURL(blob);
-  // Revoke once the download manager has read the blob.
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  await chrome.downloads.download({ url, filename });
+  try {
+    // The extension sets the File's MIME type; Chrome renames a typeless download to .txt.
+    const name = `file${filename.slice(filename.lastIndexOf('.'))}`;
+    const file = await (await jobDir(jobId)).getFileHandle(name, { create: true });
+    await withRefererRule(det.manifestUrl, refererFor(det), async () => {
+      const res = await fetch(det.manifestUrl, { credentials: 'include', signal });
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      const total = Number(res.headers.get('content-length')) || 0;
+      let received = 0;
+      let last = -1;
+      const progress = new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, out) {
+          received += chunk.length;
+          const percent = total ? Math.round((received / total) * 100) : 0;
+          if (percent !== last) onPercent((last = percent));
+          out.enqueue(chunk);
+        },
+      });
+      await res.body.pipeThrough(progress).pipeTo(await file.createWritable());
+    });
+    const url = URL.createObjectURL(await file.getFile());
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    const saved = await send({ type: 'SAVE_JOB_OUTPUT', url, filename, jobId });
+    if (!saved?.ok) throw new Error(saved?.error ?? 'download failed');
+  } catch (e) {
+    await removeJobFiles(jobId); // once saved, the service worker deletes them
+    throw e;
+  }
 }
 
 export function useJobs() {
@@ -101,7 +115,7 @@ export function useJobs() {
 
   const start = useCallback(
     (det: Detection, variant: Variant | undefined) => {
-      const jobId = newJobId();
+      const jobId = crypto.randomUUID(); // also names the job's directory on disk
       const id = { jobId, detectionId: det.id };
       const baseName = sanitizeFilename(det.customName ?? det.pageTitle);
       const begin = (phase: 'preparing' | 'saving'): void =>
@@ -112,7 +126,7 @@ export function useJobs() {
         const controller = new AbortController();
         fileJobs.current.set(jobId, controller);
         const filename = `${baseName}.${fileExt(det.manifestUrl) ?? 'mp4'}`;
-        saveFile(det, filename, controller.signal, (percent) => report({ ...id, phase: 'saving', percent }))
+        saveFile(det, jobId, filename, controller.signal, (percent) => report({ ...id, phase: 'saving', percent }))
           .then(
             () => report({ ...id, phase: 'done', percent: 100 }),
             (e) =>

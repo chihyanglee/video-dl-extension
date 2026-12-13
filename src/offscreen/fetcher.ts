@@ -41,30 +41,3 @@ export async function fetchBytes(
   }
   throw new Error(`Failed after ${MAX_RETRIES} attempts: ${String(lastErr)}`);
 }
-
-/**
- * `items.map(fn)` with at most `limit` calls in flight; results keep the input
- * order. Rejects with the first error, and starts no new call after it.
- */
-export async function mapPool<T, R>(
-  items: readonly T[],
-  limit: number,
-  fn: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let next = 0;
-  let failed = false;
-  const worker = async (): Promise<void> => {
-    while (!failed && next < items.length) {
-      const i = next++;
-      try {
-        results[i] = await fn(items[i], i);
-      } catch (e) {
-        failed = true;
-        throw e;
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return results;
-}

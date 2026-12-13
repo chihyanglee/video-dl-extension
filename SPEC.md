@@ -39,11 +39,13 @@ Phase 1 (HLS) is implemented. Phase 2 adds two source types:
   separates a standalone file from HLS/DASH segments (fetched as
   `xmlhttprequest` via MSE), avoiding segment noise.
 - Skip segment-like extensions (`.ts`, `.m4s`).
-- **Download** in the side panel, **no ffmpeg, no offscreen**: the panel fetches
-  the file itself (cookies + the page's `Referer`, see §2.3) into a Blob and
-  saves that. Handing the URL straight to `chrome.downloads` would drop the
-  `Referer`, and hotlink-protected CDNs would save their 403 page as the video.
-  Size from `Content-Length`.
+- **Download** with `chrome.downloads.download({ url })`, **no ffmpeg, no
+  offscreen**: Chrome's download manager streams the file to disk (any size)
+  and sends the browser's cookies. It does not send the page's `Referer`,
+  which hotlink-protected CDNs require, so a `declarativeNetRequest` rule
+  (§2.3) adds it for the download's lifetime. The side panel polls the
+  download for progress. Size from `Content-Length` (or the total in
+  `Content-Range`).
 - A direct-file `Detection` has `kind: 'file'`, a single variant, `encryption:
   'none'`, `supported: true`.
 
@@ -83,7 +85,6 @@ Phase 1 (HLS) is implemented. Phase 2 adds two source types:
   still downloads with sound.
 
 ### Out of phase 2 (still deferred)
-- Stream-to-disk (File System Access) for the memory ceiling.
 - Native companion app.
 - DASH `SegmentBase`/`SegmentList`, live DASH, multi-period MPDs (each is
   detected and flagged unsupported, never partially downloaded).
@@ -163,16 +164,24 @@ Pipeline per job:
    Keys can rotate mid-playlist: each segment is decrypted with the
    `#EXT-X-KEY` in effect for it, and each distinct key is fetched once. An
    `#EXT-X-MAP` declared after a key is encrypted with that key too.
-6. **Fetch all segments** with bounded concurrency + retry (see §5).
-7. **Write into ffmpeg.wasm FS**: init segment, all segments, a rewritten local
-   playlist (or feed concatenated input), key file if encrypted.
-8. **Remux**: `ffmpeg -allowed_extensions ALL -i playlist.m3u8 -c copy -movflags +faststart out.mp4`
-   (no re-encode). For AES-128, the key is provided via local key info so ffmpeg
-   decrypts during remux.
-9. **Save**: `URL.createObjectURL(blob)` → `chrome.downloads.download({ url, filename })`.
-10. **Progress**: broadcast `{ jobId, phase, fetched, total, percent }`; the side
-    panel shows it, the SW only reacts to a terminal phase (rule cleanup).
-11. **Cleanup**: free ffmpeg FS, revoke object URL.
+6. **Fetch all segments** with bounded concurrency + retry (see §5), decrypt
+   them (Web Crypto), and append them in order to one file per track on disk:
+   `jobs/<jobId>/{input,video,audio}.{ts,mp4}` in the extension's Origin
+   Private File System (OPFS). Memory holds only the segments in flight.
+7. **Remux** in a worker of its own: `ffmpeg -i <track> [-i <track>] -c copy
+   out.mp4` (no re-encode). The tracks are mounted read-only (WORKERFS reads
+   them lazily); `out.mp4` is an Emscripten device whose writes go straight
+   into an OPFS file through a synchronous access handle (worker-only API). No
+   `+faststart`: moving the index to the front would rewrite the whole file.
+   Then the track files are deleted.
+8. **Save**: `URL.createObjectURL(<OPFS out.mp4 File>)` → the SW calls
+   `chrome.downloads.download({ url, filename })`, and deletes the job's
+   directory once that download ends (link kept in `storage.session`).
+9. **Progress**: broadcast `{ jobId, phase, fetched, total, percent }`; the side
+   panel shows it, the SW only reacts to a terminal phase (rule cleanup; job
+   files too, unless the job succeeded).
+10. **Cleanup**: on failure or cancel the SW deletes the job's directory; at
+    browser startup and extension install/update it deletes all of them.
 
 ffmpeg core: **single-threaded** (`@ffmpeg/core`, no `SharedArrayBuffer`) → avoids
 cross-origin-isolation (COOP/COEP) setup. CPU is light because we only remux.
@@ -304,21 +313,20 @@ interface DownloadJob {
 - **Retry**: 3 attempts per segment, exponential backoff (250ms × 2ⁿ), then fail job.
 - **Progress**: report `fetched/total` segments during fetch phase, then a
   remux phase (indeterminate or ffmpeg progress callback).
-- **Memory ceiling**: fetched segments are held as byte arrays and joined into
-  one `Blob` when the track is complete; the Blob is handed to ffmpeg.wasm on a
-  read-only WORKERFS mount, never as one buffer: `Worker.postMessage` rejects
-  any ArrayBuffer over `0x7fe00000` bytes (~2 GiB, measured in Chrome 159).
-  Outputs from ≥ 1.5 GiB of input are written as a fragmented MP4 in ~30 s
-  pieces (segment muxer, `individual_header_trailer=0`) and concatenated back
-  into one Blob; smaller ones stay a regular `+faststart` MP4. Peak memory is a
-  bit over twice the stream's size (measured ~5 GiB for 2.2 GB): the segments,
-  plus the output in ffmpeg's in-memory FS. **Tried and rejected:** making a
-  Blob per segment as it arrives (peak ~3.8 GiB) — past ~2 GiB Chrome 159
-  returned unreadable Blobs on most runs. Stream-to-disk via File System Access
-  remains deferred.
+- **No memory ceiling; a disk one instead.** No step holds the stream in
+  memory: segments go to OPFS files as they arrive, ffmpeg reads those lazily
+  and writes its output to OPFS directly, and Chrome copies that file into
+  Downloads. Peak disk use is about twice the video's size (the tracks + the
+  output while remuxing; then the output + its copy in Downloads); it counts
+  against the extension's storage quota (by default a share of the disk).
+  History: holding the stream in memory made peak memory a bit over twice the
+  stream's size, and an 8.7 GB stream failed with "RangeError: Array buffer
+  allocation failed". Before that, one `Worker.postMessage` per ffmpeg
+  read/write failed past `0x7fe00000` bytes. Making a Blob per segment as it
+  arrived also failed: past ~2 GiB, Chrome 159 returned unreadable Blobs.
 - **Cancellation**: side panel can cancel a job → offscreen aborts fetches and
-  terminates the ffmpeg worker (the only way to stop a running remux); a queued
-  job behind it then runs on a fresh ffmpeg.
+  terminates the ffmpeg worker (the only way to stop a running remux). Every
+  remux runs on a fresh ffmpeg in a fresh worker.
 - **Service-worker restarts**: a job must finish correctly with the SW stopped
   mid-download (covered by the `big` E2E case).
 - **Offscreen document death** (e.g. out of memory): nothing can report the
