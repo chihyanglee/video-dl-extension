@@ -1,14 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
-import type { Detection, JobProgress, Variant } from '../shared/types';
+import { useEffect, useState } from 'react';
+import { fileExt } from '../shared/file';
+import { refererFor } from '../shared/request';
+import { isTerminal, type Detection, type JobProgress, type Variant } from '../shared/types';
+import { DebugPanel } from './DebugPanel';
 import { HoverPreview } from './HoverPreview';
 import { thumbnailFor } from './thumbnail';
-import { DebugPanel } from './DebugPanel';
 
 interface Props {
   detection: Detection;
   progress?: JobProgress;
   dev?: boolean;
-  onDownload: (det: Detection, variant: Variant) => void;
+  onDownload: (det: Detection, variant: Variant | undefined) => void;
   onCancel: (jobId: string) => void;
   onRename: (det: Detection, name: string) => void;
   onDismiss: (det: Detection) => void;
@@ -40,8 +42,6 @@ function fmtBytes(bytes: number): string {
   return mb > 1000 ? `${(mb / 1000).toFixed(1)} GB` : `${mb.toFixed(0)} MB`;
 }
 
-const TERMINAL = new Set(['done', 'error', 'cancelled']);
-
 function defaultName(det: Detection): string {
   return det.customName ?? det.pageTitle ?? new URL(det.manifestUrl).hostname;
 }
@@ -55,36 +55,31 @@ export function StreamRow({
   onRename,
   onDismiss,
 }: Props) {
-  const [thumb, setThumb] = useState<string | undefined>(detection.thumbnailDataUrl);
+  const [thumb, setThumb] = useState<string>();
   const [hovered, setHovered] = useState(false);
   const [selected, setSelected] = useState(0); // variant index
   const [name, setName] = useState(() => defaultName(detection));
-  const jobIdRef = useRef<string | undefined>(progress?.jobId);
-  if (progress?.jobId) jobIdRef.current = progress.jobId;
 
+  // Best-effort poster frame (cached by id); the placeholder stays on failure.
   useEffect(() => {
-    if (thumb || !detection.supported) return;
+    if (!detection.supported) return;
     let cancelled = false;
     thumbnailFor(detection)
-      .then((d) => d && !cancelled && setThumb(d))
+      .then((d) => !cancelled && setThumb(d))
       .catch(() => void 0);
     return () => {
       cancelled = true;
     };
   }, [detection.id, detection.supported]);
 
-  const variant = detection.variants[selected] ?? detection.variants[0];
-  const active = progress && !TERMINAL.has(progress.phase);
+  const variant: Variant | undefined = detection.variants[selected] ?? detection.variants[0];
+  const active = !!progress && !isTerminal(progress.phase);
   // hls.js drives HLS preview; files play natively; DASH has no in-page preview.
-  const canHoverPreview =
-    detection.supported && (detection.kind === 'master' || detection.kind === 'media' || detection.kind === 'file');
+  const canHoverPreview = detection.supported && detection.kind !== 'dash';
   const kindLabel =
     detection.kind === 'dash' ? 'DASH' : detection.kind === 'file' ? 'FILE' : 'HLS';
   // Output extension shown next to the editable name (files keep theirs; HLS/DASH → mp4).
-  const outExt =
-    detection.kind === 'file'
-      ? (detection.manifestUrl.match(/\.(mp4|webm|mov|m4v|ogv|ogg)/i)?.[1] ?? 'mp4').toLowerCase()
-      : 'mp4';
+  const outExt = (detection.kind === 'file' && fileExt(detection.manifestUrl)) || 'mp4';
 
   const commitName = () => {
     const trimmed = name.trim();
@@ -106,9 +101,9 @@ export function StreamRow({
       <div className="thumb">
         {hovered && canHoverPreview ? (
           <HoverPreview
-            variantUrl={variant?.url ?? detection.manifestUrl}
+            url={variant?.url ?? detection.manifestUrl}
             native={detection.kind === 'file'}
-            referer={detection.headers?.referer ?? detection.pageUrl}
+            referer={refererFor(detection)}
           />
         ) : thumb ? (
           <img src={thumb} alt="" />
@@ -158,7 +153,9 @@ export function StreamRow({
                 : ''}
               {progress?.percent != null ? ` · ${progress.percent}%` : ''}
             </span>
-            <button onClick={() => jobIdRef.current && onCancel(jobIdRef.current)}>✕</button>
+            <button title="Cancel download" onClick={() => onCancel(progress.jobId)}>
+              ✕
+            </button>
           </div>
         ) : (
           <div className="actions">

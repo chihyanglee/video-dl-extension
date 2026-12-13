@@ -47,7 +47,7 @@ ffmpeg.wasm in the browser.
 
 | In scope | Out of scope |
 |---|---|
-| Non-DRM HLS **VOD** (TS + fMP4, master + media, AES-128) | YouTube (DASH + signature cipher) |
+| Non-DRM HLS **VOD** (TS + fMP4, master + media, AES-128 incl. key rotation) | YouTube (DASH + signature cipher) |
 | **DASH** (`.mpd`) static/VOD, `SegmentTemplate` numbering | DASH `SegmentBase`/`SegmentList`, live, multi-period |
 | **Direct files** (`.mp4`/`.webm`/`.mov`/…) | DRM (Widevine, FairPlay, SAMPLE-AES, DASH ContentProtection) |
 | Remux/mux to mp4 (no transcode) | Live streams, format conversion / re-encode |
@@ -83,7 +83,14 @@ and lacks a stable DOM/Worker environment — it cannot host a multi-minute
 download + wasm job. The offscreen document is the canonical MV3 home for that
 work. The SW only detects, stores, and routes. (One exception: `chrome.downloads`
 isn't exposed to offscreen documents, so the offscreen doc hands its blob URL to
-the SW, which performs the actual save.)
+the SW, which performs the actual save.) Because the SW can be killed at any
+moment — even mid-download — it keeps **no job state in memory**: the offscreen
+document owns its job queue and closes itself when the queue is empty.
+
+**How does the panel learn about detections?** Through storage, not messages.
+The SW is the only writer of the per-tab list in `chrome.storage.session`; the
+side panel and the toolbar badge both watch `storage.onChanged`. Runtime
+messages carry only commands and download progress.
 
 **Why ffmpeg.wasm (single-threaded)?** Multithreaded ffmpeg needs
 `SharedArrayBuffer` → cross-origin isolation (COOP/COEP), which is painful for
@@ -113,6 +120,8 @@ video-dl-extension/
 │  └─ ffmpeg-core/            # bundled single-thread ffmpeg.wasm core (local)
 │     ├─ ffmpeg-core.js
 │     └─ ffmpeg-core.wasm     # ~32 MB
+├─ e2e/
+│  └─ run.mjs                 # end-to-end test: real extension in headless Chrome
 ├─ test/
 │  ├─ hls-test.html           # local page that plays public HLS test streams
 │  └─ hls.min.js              # hls.js copied locally (no CDN)
@@ -120,29 +129,36 @@ video-dl-extension/
    ├─ manifest.config.ts      # MV3 manifest (crxjs defineManifest)
    ├─ shared/
    │  ├─ types.ts             # Detection, DownloadJob (source union), JobProgress
-   │  ├─ messages.ts          # typed runtime message channel
-   │  ├─ m3u8.ts              # HLS manifest parser (master/media/key/endlist)
+   │  ├─ messages.ts          # typed runtime message channel (Message, send, onMessage)
+   │  ├─ storage.ts           # chrome.storage keys shared between contexts
+   │  ├─ request.ts           # Referer rewrite (declarativeNetRequest) + auth headers
+   │  ├─ m3u8.ts              # HLS manifest parser (master/media/keys/endlist)
    │  ├─ mpd.ts               # DASH MPD parser + segment-URL builder
+   │  ├─ file.ts              # direct-file extension check
    │  └─ hash.ts              # stable id hash for manifest URLs
    ├─ background/
-   │  ├─ index.ts             # SW entry: routing, offscreen lifecycle, download Referer rule
-   │  ├─ detect.ts            # match + classify + capture headers + badge
-   │  └─ store.ts             # per-tab detection state (storage.session)
+   │  ├─ index.ts             # SW entry: badge, routing, starting jobs, saving files
+   │  ├─ detect.ts            # webRequest: spot candidates + capture headers
+   │  ├─ classify.ts          # candidate → Detection (fetch + parse + de-dup)
+   │  └─ store.ts             # per-tab detection list (storage.session), sole writer
    ├─ offscreen/
    │  ├─ offscreen.html
-   │  ├─ index.ts             # job runner: HLS (fetch→decrypt→remux) + DASH (a/v→mux)
-   │  ├─ fetcher.ts           # concurrent segment fetch + retry/backoff
+   │  ├─ index.ts             # job queue: fetch tracks (HLS / DASH) → mux → save
+   │  ├─ fetcher.ts           # fetch with retry/backoff + bounded concurrency
    │  ├─ decrypt.ts           # AES-128-CBC (Web Crypto) + IV derivation
-   │  └─ ffmpeg.ts            # ffmpeg.wasm load + remux (HLS) + a/v mux (DASH)
+   │  └─ ffmpeg.ts            # ffmpeg.wasm load + mux to MP4
    └─ sidepanel/
       ├─ index.html
       ├─ main.tsx
-      ├─ App.tsx              # tab tracking, detections, job state, dev toggle
+      ├─ App.tsx              # layout: header, Downloads section, Detected list
+      ├─ useDetections.ts     # active tab + its live detection list
+      ├─ useJobs.ts           # download jobs; runs direct-file downloads
       ├─ StreamRow.tsx        # row: thumbnail, quality, download, progress
       ├─ DebugPanel.tsx       # dev-mode inspector: probe + manifest viewer
-      ├─ HoverPreview.tsx     # on-hover hls.js mini-player
-      ├─ referer.ts           # Referer-rewrite (declarativeNetRequest) + fetch helpers
-      ├─ thumbnail.ts         # hls.js → canvas → cached dataURL
+      ├─ HoverPreview.tsx     # on-hover mini-player (hls.js / native)
+      ├─ fetch.ts             # fetchBlob / probe (with the page's Referer)
+      ├─ thumbnail.ts         # poster frame: <video> → canvas → dataURL
+      ├─ thumbnail-cache.ts   # bounded thumbnail cache (storage.local)
       └─ styles.css
 ```
 
@@ -151,7 +167,7 @@ video-dl-extension/
 ## Getting started
 
 ### Prerequisites
-- Node.js ≥ 20 (developed on 24), pnpm ≥ 9 (developed on 11)
+- Node.js ≥ 22.12 (developed on 24), pnpm ≥ 9 (developed on 11)
 - Chrome ≥ 116 (for the offscreen + side panel APIs used)
 
 ### Install & build
@@ -164,8 +180,9 @@ pnpm build      # tsc --noEmit && vite build  →  dist/
 Other scripts:
 
 ```bash
-pnpm dev        # Vite dev build with HMR
-pnpm test       # vitest unit tests
+pnpm dev        # Vite dev build with HMR (overwrites dist/ — rebuild afterwards)
+pnpm test run   # vitest unit tests, one pass (`pnpm test` watches)
+pnpm e2e        # end-to-end test in headless Chrome (after `pnpm build`)
 pnpm typecheck  # tsc --noEmit
 pnpm serve:test # serve test/ at http://localhost:8080
 ```
@@ -194,34 +211,65 @@ To test the AES-128 path, append your own encrypted VOD URL:
 
 ## Testing
 
-Pure domain logic is unit-tested with **vitest** (`pnpm test`) — 26 tests across
-5 files:
+### Unit tests
 
-- **HLS parser** (`m3u8.test.ts`, 10) — master/media classification, variant
+Pure logic is unit-tested with **vitest** (`pnpm test run`) — 49 tests across
+7 files:
+
+- **HLS parser** (`m3u8.test.ts`, 13) — master/media classification, variant
   sorting + URL resolution, duration summation, ENDLIST (VOD/live), AES-128 vs
-  SAMPLE-AES classification, `#EXT-X-MAP`, and CMAF single-file byte-range
-  segments (`#EXT-X-BYTERANGE`).
-- **DASH MPD parser** (`mpd.test.ts`, 8) — ISO-8601 duration, video/audio
+  SAMPLE-AES classification, per-segment keys (rotation, `METHOD=NONE`, encrypted
+  `#EXT-X-MAP`), and CMAF single-file byte-range segments (`#EXT-X-BYTERANGE`).
+- **DASH MPD parser** (`mpd.test.ts`, 10) — ISO-8601 duration, video/audio
   representation classification + sorting, `BaseURL` resolution, `SegmentTemplate`
-  (`$Number$`/`$RepresentationID$`/`%0Nd`) and `SegmentTimeline`, live +
-  `ContentProtection` flagged unsupported.
+  (`$Number$`/`$RepresentationID$`/`%0Nd`) and `SegmentTimeline` (incl. `r=-1`),
+  live / `ContentProtection` / multi-period flagged unsupported.
 - **Decryption** (`decrypt.test.ts`, 5) — AES-128-CBC round-trip and IV
-  derivation (explicit IV + sequence-number default); needs Node ≥ 20 WebCrypto.
-- **Detection store** (`store.test.ts`, 1) and **thumbnail cache**
-  (`thumbnail-cache.test.ts`, 2).
+  derivation (explicit IV + sequence-number default).
+- **Detection store** (`store.test.ts`, 7) — atomic, serialized writes.
+- **Fetch helpers** (`fetcher.test.ts`, 5; `sidepanel/fetch.test.ts`, 6) —
+  bounded concurrency, byte ranges (incl. servers that ignore `Range`), byte
+  caps, probing without downloading the body.
+- **Thumbnail cache** (`thumbnail-cache.test.ts`, 3).
 
-The end-to-end download (network → ffmpeg.wasm → file) cannot be exercised
-headlessly; it has been **verified manually in Chrome** against the test page
-above (HLS, DASH, and direct-file paths).
+### End-to-end test
+
+`pnpm build && pnpm e2e` loads `dist/` into headless Chrome, serves generated
+fixtures from localhost, drives the real side panel (detect → thumbnail →
+download), and checks every saved file's packet counts with ffprobe. It needs
+Chrome (`CHROME_PATH` overrides the lookup) and `ffmpeg` + `ffprobe` on PATH.
+
+| Case | What it covers |
+|---|---|
+| `hls-ts` | master playlist, TS segments |
+| `hls-aes` | AES-128 with key rotation, explicit + sequence-number IVs |
+| `hls-fmp4` | fMP4 with demuxed audio; renaming the file |
+| `dash` | `SegmentTemplate` + `SegmentTimeline`, video + audio muxed |
+| `file` | direct `.mp4` (fetched by the side panel) |
+| `hotlink-hls`, `hotlink-file` | server answers 403 without the page's `Referer` |
+| `paused` | pausing detection survives a service-worker restart |
+| `broken` | a segment 404s mid-job: the error sticks and the queued job still runs |
+| `cancel-early` | cancelling before the offscreen document exists |
+| `crash` | the offscreen document dies mid-job: the panel reports it, a retry works |
+| `panel-close` | the panel goes away mid-thumbnail without leaving a `Referer` rule |
+| `big` (opt-in) | a 2.2 GB stream: cancel mid-remux with a job queued behind it, then a full download with the service worker stopped half-way |
+
+Cases also check that the offscreen document closed itself and that no
+`Referer` rule was left behind. The opt-in case is slow and needs ~8 GB of disk:
+`E2E_BIG=1 E2E_WORK=<dir on a real disk> pnpm e2e big`.
 
 ---
 
 ## Known limitations (accepted for MVP)
 
-- **Memory ceiling:** the whole stream is buffered in the ffmpeg.wasm filesystem,
-  so very long / large streams can exhaust the offscreen document's heap. Errors
-  surface in the side panel rather than hanging silently. A future phase can
-  stream to disk via the File System Access API.
+- **Memory ceiling:** segments go to Chrome's blob storage as they arrive (it
+  can page to disk), but ffmpeg.wasm keeps the finished output in memory until
+  the remux ends, so peak memory is roughly the size of the video plus overhead
+  (measured: ~3.8 GiB for a 2.2 GB download). Very long streams can still
+  exhaust the offscreen document; the side panel then reports the download as
+  stopped. Streams of 1.5 GiB and up are saved as a
+  fragmented MP4 (plays everywhere; a few older tools mishandle fMP4). A future
+  phase can stream to disk via the File System Access API.
 - **Output location:** files save only to the browser Downloads folder (MV3
   sandbox).
 - **Header expiry:** request headers captured at detection time may expire before

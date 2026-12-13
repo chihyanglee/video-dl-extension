@@ -101,8 +101,61 @@ describe('parseMedia', () => {
     ].join('\n');
     const media = parseMedia(text, 'https://h/path/media.m3u8');
     expect(media.encryption).toBe('aes-128');
-    expect(media.key?.uri).toBe('https://h/path/key.bin');
-    expect(media.key?.iv).toBe('0x00112233445566778899aabbccddeeff');
+    expect(media.segments[0].key).toEqual({
+      uri: 'https://h/path/key.bin',
+      iv: '0x00112233445566778899aabbccddeeff',
+    });
+  });
+
+  it('gives each segment the key in effect when keys rotate or encryption stops', () => {
+    const text = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="k1.bin"',
+      '#EXTINF:4.0,',
+      'seg0.ts',
+      '#EXT-X-KEY:METHOD=AES-128,URI="k2.bin",IV=0x01',
+      '#EXTINF:4.0,',
+      'seg1.ts',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:4.0,',
+      'seg2.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    const media = parseMedia(text, 'https://h/path/media.m3u8');
+    expect(media.segments.map((s) => s.key)).toEqual([
+      { uri: 'https://h/path/k1.bin', iv: undefined },
+      { uri: 'https://h/path/k2.bin', iv: '0x01' },
+      undefined,
+    ]);
+    // A clear tail must not hide that the playlist needs decrypting.
+    expect(media.encryption).toBe('aes-128');
+  });
+
+  it('marks an init segment declared after the key as encrypted with it', () => {
+    const text = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="k.bin",IV=0x02',
+      '#EXT-X-MAP:URI="init.mp4"',
+      '#EXTINF:4.0,',
+      'seg0.m4s',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    const media = parseMedia(text, 'https://h/path/media.m3u8');
+    expect(media.initSegment?.key).toEqual({ uri: 'https://h/path/k.bin', iv: '0x02' });
+  });
+
+  it('stays unsupported-drm when any stretch is SAMPLE-AES', () => {
+    const text = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="key.bin"',
+      '#EXTINF:4.0,',
+      'seg0.ts',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:4.0,',
+      'seg1.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    expect(parseMedia(text, 'https://h/path/media.m3u8').encryption).toBe('unsupported-drm');
   });
 
   it('flags SAMPLE-AES as unsupported DRM', () => {

@@ -1,231 +1,225 @@
-import { parseMedia } from '../shared/m3u8';
-import { buildSegmentUrls, parseMpd } from '../shared/mpd';
-import type { DownloadJob, JobPhase, JobProgress } from '../shared/types';
+import { parseMedia, type SegmentRef } from '../shared/m3u8';
+import { onMessage, send } from '../shared/messages';
+import { buildSegmentUrls, parseMpd, type DashRep } from '../shared/mpd';
+import type { DownloadJob, JobPhase, JobProgress, JobSource } from '../shared/types';
 import { decryptSegment, importAesKey, parseIv } from './decrypt';
-import { fetchAll, fetchBytes } from './fetcher';
-import { muxAvToMp4, remuxToMp4 } from './ffmpeg';
+import { fetchBytes, mapPool } from './fetcher';
+import { muxToMp4, type MuxInput } from './ffmpeg';
 
-const controllers = new Map<string, AbortController>();
+// The offscreen document: runs download jobs. It exists only while there is
+// work — the service worker creates it for a job, and it closes itself when
+// its queue drains (which also frees ffmpeg's wasm heap).
+//
+//   job → fetch the tracks (hlsInputs / dashInputs) → muxToMp4 → save
 
-// One ffmpeg instance + fixed FS filenames → jobs must not overlap. Serialize.
-let jobChain: Promise<void> = Promise.resolve();
+const FETCH_CONCURRENCY = 6;
 
-function enqueueJob(job: DownloadJob): void {
-  const ac = new AbortController();
-  controllers.set(job.jobId, ac); // registered now so CANCEL works while queued
-  jobChain = jobChain.then(() => runJob(job, ac));
-}
+// --- progress -------------------------------------------------------------
 
-function report(job: DownloadJob, phase: JobPhase, extra: Partial<JobProgress> = {}): void {
+function report(job: DownloadJob, phase: JobPhase, extra: Partial<JobProgress> = {}) {
   const progress: JobProgress = { jobId: job.jobId, detectionId: job.detectionId, phase, ...extra };
-  chrome.runtime.sendMessage({ type: 'JOB_PROGRESS', progress }).catch(() => void 0);
+  return send({ type: 'JOB_PROGRESS', progress });
 }
 
-function concat(chunks: Uint8Array[]): Uint8Array {
-  const total = chunks.reduce((n, c) => n + c.length, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.length;
-  }
-  return out;
+/** Progress callback for one track's fetch, mapped onto `from`..`to` percent of the job. */
+function segmentProgress(job: DownloadJob, from: number, to: number) {
+  return (fetched: number, total: number): void =>
+    void report(job, 'segments', {
+      fetched,
+      total,
+      percent: Math.round(from + (fetched / total) * (to - from)),
+    });
 }
 
-// --- HLS: fetch playlist → (decrypt) → concat into one elementary track ---
-interface HlsTrack {
-  bytes: Uint8Array;
-  fmp4: boolean; // had an #EXT-X-MAP init segment (fMP4/CMAF) vs MPEG-TS
-}
+// --- fetching a track -----------------------------------------------------
 
-async function buildHlsTrack(
+/**
+ * Fetch `refs` (a few at a time) and join them, in order, into one Blob.
+ * Each part becomes a Blob the moment it arrives, so the bytes move to Chrome's
+ * blob storage (which can page to disk) and never pile up in this page's heap.
+ */
+async function fetchParts(
   job: DownloadJob,
-  mediaPlaylistUrl: string,
+  refs: SegmentRef[],
   signal: AbortSignal,
-  onProgress: (done: number, total: number) => void,
-): Promise<HlsTrack> {
-  const res = await fetch(mediaPlaylistUrl, { credentials: 'include', signal });
-  if (!res.ok) throw new Error(`Manifest HTTP ${res.status}`);
-  const media = parseMedia(await res.text(), mediaPlaylistUrl);
+  onProgress: (fetched: number, total: number) => void,
+  decrypt: (bytes: Uint8Array, ref: SegmentRef, index: number) => Promise<Uint8Array> = async (b) => b,
+): Promise<Blob> {
+  let fetched = 0;
+  const parts = await mapPool(refs, FETCH_CONCURRENCY, async (ref, i) => {
+    const bytes = await decrypt(await fetchBytes(ref, job.headers, signal), ref, i);
+    signal.throwIfAborted(); // the job ended while this part was in flight
+    onProgress(++fetched, refs.length);
+    return new Blob([bytes as BlobPart]);
+  });
+  return new Blob(parts);
+}
 
+async function fetchText(job: DownloadJob, url: string, signal: AbortSignal): Promise<string> {
+  return new TextDecoder().decode(await fetchBytes({ url }, job.headers, signal));
+}
+
+// --- HLS ------------------------------------------------------------------
+
+/** One media playlist → one track; `name`'s extension tells ffmpeg the container. */
+async function hlsTrack(
+  job: DownloadJob,
+  playlistUrl: string,
+  name: string,
+  signal: AbortSignal,
+  onProgress: (fetched: number, total: number) => void,
+): Promise<MuxInput> {
+  const media = parseMedia(await fetchText(job, playlistUrl, signal), playlistUrl);
   if (!media.endlist) throw new Error('Live stream — not supported');
   if (media.encryption === 'unsupported-drm') throw new Error('DRM-protected — not supported');
   if (!media.segments.length) throw new Error('No segments found');
 
-  let cryptoKey: CryptoKey | undefined;
-  if (media.encryption === 'aes-128' && media.key?.uri) {
-    report(job, 'key');
-    cryptoKey = await importAesKey(await fetchBytes(media.key.uri, job.headers, signal));
-  }
-
-  const segBytes = await fetchAll(media.segments, job.headers, signal, onProgress);
-
-  let decrypted = segBytes;
-  if (cryptoKey) {
-    decrypted = [];
-    for (let i = 0; i < segBytes.length; i++) {
-      if (signal.aborted) throw new DOMException('aborted', 'AbortError');
-      const iv = parseIv(media.key!.iv, media.mediaSequence + i);
-      decrypted.push(await decryptSegment(cryptoKey, iv, segBytes[i]));
+  // AES-128 keys can rotate mid-playlist: every part names its own key, and
+  // each distinct key is fetched once.
+  const keys = new Map<string, Promise<CryptoKey>>();
+  const keyFor = (uri: string): Promise<CryptoKey> => {
+    let key = keys.get(uri);
+    if (!key) {
+      key = fetchBytes({ url: uri }, job.headers, signal).then(importAesKey);
+      keys.set(uri, key);
     }
-  }
+    return key;
+  };
+  if (media.encryption === 'aes-128') void report(job, 'key');
 
-  const parts: Uint8Array[] = [];
-  const fmp4 = !!media.initSegment;
-  if (media.initSegment) {
-    parts.push(
-      await fetchBytes(media.initSegment.url, job.headers, signal, media.initSegment.byteRange),
-    );
-  }
-  parts.push(...decrypted);
-  return { bytes: concat(parts), fmp4 };
+  // The init segment (fMP4) goes first. It shares the first segment's sequence
+  // number; that only matters as its IV fallback, and an encrypted init has to
+  // carry an explicit IV anyway.
+  const init = media.initSegment ? [media.initSegment] : [];
+  const data = await fetchParts(job, [...init, ...media.segments], signal, onProgress, async (bytes, ref, i) => {
+    if (!ref.key) return bytes;
+    const sequence = media.mediaSequence + Math.max(0, i - init.length);
+    return decryptSegment(await keyFor(ref.key.uri), parseIv(ref.key.iv, sequence), bytes);
+  });
+  return { name: `${name}.${init.length ? 'mp4' : 'ts'}`, data };
 }
 
-async function runHls(
+async function hlsInputs(
   job: DownloadJob,
-  mediaPlaylistUrl: string,
-  audioPlaylistUrl: string | undefined,
+  source: Extract<JobSource, { type: 'hls' }>,
   signal: AbortSignal,
-): Promise<Uint8Array> {
-  report(job, 'manifest', { percent: 1 });
-
-  // Muxed audio (typical HLS): one track, single remux.
-  if (!audioPlaylistUrl) {
-    report(job, 'segments', { fetched: 0, percent: 5 });
-    const v = await buildHlsTrack(job, mediaPlaylistUrl, signal, (done, total) =>
-      report(job, 'segments', { fetched: done, total, percent: 5 + Math.round((done / total) * 70) }),
-    );
-    report(job, 'remux', { percent: 80 });
-    return remuxToMp4(v.bytes, v.fmp4 ? 'input.mp4' : 'input.ts');
+): Promise<MuxInput[]> {
+  // Muxed audio (typical HLS): a single track.
+  if (!source.audioPlaylistUrl) {
+    return [await hlsTrack(job, source.mediaPlaylistUrl, 'input', signal, segmentProgress(job, 5, 78))];
   }
-
-  // Demuxed audio (e.g. X/Twitter): build video + audio tracks, then mux.
-  // Progress: video 5..55, audio 55..78.
-  report(job, 'segments', { fetched: 0, percent: 5 });
-  const video = await buildHlsTrack(job, mediaPlaylistUrl, signal, (done, total) =>
-    report(job, 'segments', { fetched: done, total, percent: 5 + Math.round((done / total) * 50) }),
-  );
-  const audio = await buildHlsTrack(job, audioPlaylistUrl, signal, (done, total) =>
-    report(job, 'segments', { fetched: done, total, percent: 55 + Math.round((done / total) * 23) }),
-  );
-  report(job, 'remux', { percent: 80 });
-  return muxAvToMp4(
-    video.bytes,
-    video.fmp4 ? 'video.mp4' : 'video.ts',
-    audio.bytes,
-    audio.fmp4 ? 'audio.mp4' : 'audio.ts',
-  );
+  // Demuxed audio (e.g. X/Twitter): video and audio are separate playlists.
+  return [
+    await hlsTrack(job, source.mediaPlaylistUrl, 'video', signal, segmentProgress(job, 5, 55)),
+    await hlsTrack(job, source.audioPlaylistUrl, 'audio', signal, segmentProgress(job, 55, 78)),
+  ];
 }
 
-// --- DASH: parse MPD → fetch video+audio tracks → mux ---
-async function fetchTrack(
+// --- DASH -----------------------------------------------------------------
+
+async function dashTrack(
   job: DownloadJob,
-  initUrl: string | undefined,
-  mediaUrls: string[],
+  rep: DashRep,
+  durationSec: number,
+  name: string,
   signal: AbortSignal,
-  onProgress: (done: number, total: number) => void,
-): Promise<Uint8Array> {
-  const parts: Uint8Array[] = [];
-  if (initUrl) parts.push(await fetchBytes(initUrl, job.headers, signal));
-  // DASH SegmentTemplate yields whole-file segment URLs (no byte ranges).
-  const segs = await fetchAll(mediaUrls.map((url) => ({ url })), job.headers, signal, onProgress);
-  parts.push(...segs);
-  return concat(parts);
+  onProgress: (fetched: number, total: number) => void,
+): Promise<MuxInput> {
+  // SegmentTemplate yields whole-file segment URLs (no byte ranges).
+  const { initUrl, mediaUrls } = buildSegmentUrls(rep, durationSec);
+  if (!mediaUrls.length) throw new Error(`No ${name} segments resolved`);
+  const refs = [...(initUrl ? [initUrl] : []), ...mediaUrls].map((url) => ({ url }));
+  return { name: `${name}.mp4`, data: await fetchParts(job, refs, signal, onProgress) };
 }
 
-async function runDash(
+async function dashInputs(
   job: DownloadJob,
-  mpdUrl: string,
-  videoRepId: string,
+  source: Extract<JobSource, { type: 'dash' }>,
   signal: AbortSignal,
-): Promise<Uint8Array> {
-  report(job, 'manifest', { percent: 1 });
-  const res = await fetch(mpdUrl, { credentials: 'include', signal });
-  if (!res.ok) throw new Error(`MPD HTTP ${res.status}`);
-  const mpd = parseMpd(await res.text(), mpdUrl);
+): Promise<MuxInput[]> {
+  const mpd = parseMpd(await fetchText(job, source.mpdUrl, signal), source.mpdUrl);
   if (!mpd.supported) throw new Error(mpd.reason ?? 'Unsupported DASH');
-
-  const video = mpd.video.find((r) => r.id === videoRepId) ?? mpd.video[0];
+  const video = mpd.video.find((r) => r.id === source.videoRepId) ?? mpd.video[0];
   if (!video) throw new Error('No video representation');
-  const audio = mpd.audio[0]; // best audio (sorted highest bandwidth)
+  const audio = mpd.audio[0]; // best audio (sorted highest bandwidth first)
 
-  const v = buildSegmentUrls(video, mpd.durationSec);
-  if (!v.mediaUrls.length) throw new Error('No video segments resolved');
-  const a = audio ? buildSegmentUrls(audio, mpd.durationSec) : undefined;
-
-  // Progress spans both tracks: video 5..50, audio 50..75.
-  const vTotal = v.mediaUrls.length;
-  const aTotal = a?.mediaUrls.length ?? 0;
-  report(job, 'segments', { fetched: 0, total: vTotal + aTotal, percent: 5 });
-
-  const videoBytes = await fetchTrack(job, v.initUrl, v.mediaUrls, signal, (done) =>
-    report(job, 'segments', {
-      fetched: done,
-      total: vTotal + aTotal,
-      percent: 5 + Math.round((done / vTotal) * 45),
-    }),
-  );
-
-  report(job, 'remux', { percent: 80 });
-  if (!a) {
-    // Video-only DASH → remux single track.
-    return remuxToMp4(videoBytes, 'input.mp4');
+  if (!audio) {
+    return [await dashTrack(job, video, mpd.durationSec, 'input', signal, segmentProgress(job, 5, 78))];
   }
-
-  const audioBytes = await fetchTrack(job, a.initUrl, a.mediaUrls, signal, (done) =>
-    report(job, 'segments', {
-      fetched: vTotal + done,
-      total: vTotal + aTotal,
-      percent: 50 + Math.round((done / aTotal) * 25),
-    }),
-  );
-
-  report(job, 'remux', { percent: 80 });
-  return muxAvToMp4(videoBytes, 'video.mp4', audioBytes, 'audio.mp4');
+  return [
+    await dashTrack(job, video, mpd.durationSec, 'video', signal, segmentProgress(job, 5, 55)),
+    await dashTrack(job, audio, mpd.durationSec, 'audio', signal, segmentProgress(job, 55, 78)),
+  ];
 }
 
-async function runJob(job: DownloadJob, ac: AbortController): Promise<void> {
-  const signal = ac.signal;
+// --- one job --------------------------------------------------------------
 
+async function runJob(job: DownloadJob, controller: AbortController): Promise<void> {
+  const { signal } = controller;
   try {
-    const mp4 =
+    signal.throwIfAborted(); // cancelled while it was queued
+    void report(job, 'manifest', { percent: 1 });
+    const inputs =
       job.source.type === 'hls'
-        ? await runHls(job, job.source.mediaPlaylistUrl, job.source.audioPlaylistUrl, signal)
-        : await runDash(job, job.source.mpdUrl, job.source.videoRepId, signal);
+        ? await hlsInputs(job, job.source, signal)
+        : await dashInputs(job, job.source, signal);
 
-    report(job, 'saving', { percent: 95 });
-    const url = URL.createObjectURL(new Blob([mp4 as BlobPart], { type: 'video/mp4' }));
-    // Offscreen documents have no chrome.downloads API. Delegate the save to the
-    // service worker, which can resolve our same-origin blob: URL. Await it so
-    // the blob is consumed before we report 'done' (which lets the SW tear the
-    // offscreen doc down and revoke the blob).
-    const res = (await chrome.runtime.sendMessage({
-      type: 'OFFSCREEN_SAVE',
-      jobId: job.jobId,
-      url,
-      filename: job.filename,
-    })) as { ok?: boolean; error?: string } | undefined;
+    void report(job, 'remux', { percent: 80 });
+    const mp4 = await muxToMp4(inputs, signal);
+
+    void report(job, 'saving', { percent: 95 });
+    // Offscreen documents have no chrome.downloads; the service worker (same
+    // origin, so it can resolve our blob: URL) starts the download and replies.
+    const url = URL.createObjectURL(mp4);
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    if (!res?.ok) throw new Error(res?.error ?? 'download failed');
+    const saved = await send({ type: 'OFFSCREEN_SAVE', url, filename: job.filename });
+    if (!saved?.ok) throw new Error(saved?.error ?? 'download failed');
 
-    report(job, 'done', { percent: 100 });
+    await report(job, 'done', { percent: 100 });
   } catch (e) {
-    const aborted = e instanceof DOMException && e.name === 'AbortError';
-    report(job, aborted ? 'cancelled' : 'error', { error: aborted ? undefined : String(e) });
-  } finally {
-    controllers.delete(job.jobId);
+    // Whatever was thrown, a job the user cancelled ends as "cancelled".
+    const cancelled = signal.aborted;
+    // One part failing leaves the others in flight; stop them, or they would
+    // report progress for a job that is over.
+    controller.abort();
+    await report(job, cancelled ? 'cancelled' : 'error', cancelled ? {} : { error: String(e) });
   }
 }
 
-chrome.runtime.onMessage.addListener((msg) => {
-  if (msg?.type === 'OFFSCREEN_START') {
-    enqueueJob(msg.job as DownloadJob);
-  } else if (msg?.type === 'OFFSCREEN_CANCEL') {
-    controllers.get(msg.jobId)?.abort();
+// --- job queue ------------------------------------------------------------
+// One ffmpeg instance with fixed FS paths → jobs run one at a time.
+
+const controllers = new Map<string, AbortController>(); // queued + running jobs
+let queue: Promise<void> = Promise.resolve();
+let closing = false;
+
+function enqueue(job: DownloadJob): void {
+  const controller = new AbortController();
+  controllers.set(job.jobId, controller); // registered now so cancel works while queued
+  queue = queue
+    .then(() => runJob(job, controller))
+    .then(() => {
+      controllers.delete(job.jobId);
+      if (controllers.size > 0) return;
+      closing = true;
+      window.close();
+    });
+}
+
+onMessage((msg) => {
+  switch (msg.type) {
+    case 'OFFSCREEN_START':
+      // Once closing, stay silent: the service worker gets no ack, retries, and
+      // a fresh document takes the job.
+      if (closing) return undefined;
+      enqueue(msg.job);
+      return { ok: true };
+
+    case 'CANCEL_DOWNLOAD':
+      controllers.get(msg.jobId)?.abort();
+      return undefined; // not ours alone: direct-file jobs live in the side panel
+
+    default:
+      return undefined;
   }
 });
-
-// Tell the SW we're listening — it withholds OFFSCREEN_START until this lands,
-// otherwise a job sent right after createDocument() can arrive before this
-// module has evaluated and be dropped.
-chrome.runtime.sendMessage({ type: 'OFFSCREEN_READY' }).catch(() => void 0);

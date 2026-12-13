@@ -56,6 +56,14 @@ describe('parseMpd', () => {
     expect(r.supported).toBe(false);
     expect(r.reason).toBe('DRM-protected');
   });
+
+  it('flags a multi-period MPD as unsupported', () => {
+    const period = staticMpd.slice(staticMpd.indexOf('  <Period>'), staticMpd.indexOf('</MPD>'));
+    const multi = staticMpd.replace('</MPD>', `${period}</MPD>`);
+    const r = parseMpd(multi, 'https://h/base/manifest.mpd');
+    expect(r.supported).toBe(false);
+    expect(r.reason).toBe('Multi-period DASH');
+  });
 });
 
 describe('buildSegmentUrls', () => {
@@ -86,5 +94,22 @@ describe('buildSegmentUrls', () => {
     };
     const { mediaUrls } = buildSegmentUrls(rep, 12);
     expect(mediaUrls).toHaveLength(3);
+  });
+
+  it('expands S@r=-1 to the end of the presentation', () => {
+    const rep: DashRep = {
+      id: 'v0',
+      bandwidth: 1,
+      mediaTemplate: 'https://h/seg-$Number$.m4s',
+      startNumber: 1,
+      timeline: [{ t: 0, d: 4000, r: -1 }],
+      timescale: 1000,
+    };
+    // 10 s of 4 s segments → 3 segments (the last one short).
+    expect(buildSegmentUrls(rep, 10).mediaUrls).toEqual([
+      'https://h/seg-1.m4s',
+      'https://h/seg-2.m4s',
+      'https://h/seg-3.m4s',
+    ]);
   });
 });
