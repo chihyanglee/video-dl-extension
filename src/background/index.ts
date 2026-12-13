@@ -1,7 +1,8 @@
 import { hashId } from '../shared/hash';
+import { removeJobFiles } from '../shared/jobFiles';
 import { onMessage, send, type Reply } from '../shared/messages';
 import { addRefererRule, hostFilter, removeRefererRule } from '../shared/request';
-import { tabIdOfDetectionsKey } from '../shared/storage';
+import { savingKey, tabIdOfDetectionsKey } from '../shared/storage';
 import { isTerminal, type Detection, type DownloadJob } from '../shared/types';
 import { registerDetection } from './detect';
 import { clearTab, patchDetection, removeDetection } from './store';
@@ -15,10 +16,14 @@ registerDetection();
 
 // --- Side panel: open on toolbar click ---
 chrome.runtime.onInstalled.addListener(() => {
+  void removeJobFiles(); // a reload or update ended every job
   chrome.sidePanel
     .setPanelBehavior({ openPanelOnActionClick: true })
     .catch((e) => console.warn('sidePanel behavior:', e));
 });
+
+// No job survives a browser restart; their files would otherwise stay forever.
+chrome.runtime.onStartup.addListener(() => void removeJobFiles());
 
 // --- Tabs: detections belong to the page that produced them ---
 chrome.tabs.onRemoved.addListener((tabId) => void clearTab(tabId));
@@ -84,6 +89,31 @@ async function startJob(job: DownloadJob): Promise<void> {
   throw new Error('Could not start the download (offscreen document did not respond)');
 }
 
+// --- Saving a job's output ---
+// The MP4 is a file on disk (shared/jobFiles.ts). Chrome copies it into
+// Downloads after download() returns, so the file has to stay until that
+// download ends; the download id → job id link lives in storage.session.
+
+async function saveJobOutput(url: string, filename: string, jobId: string): Promise<void> {
+  const id = await chrome.downloads.download({ url, filename, saveAs: false });
+  await chrome.storage.session.set({ [savingKey(id)]: jobId });
+  // A small file can be done before onChanged has the link to act on.
+  const [item] = await chrome.downloads.search({ id });
+  if (item?.state !== 'in_progress') await savingEnded(id);
+}
+
+async function savingEnded(downloadId: number): Promise<void> {
+  const key = savingKey(downloadId);
+  const jobId = (await chrome.storage.session.get(key))[key] as string | undefined;
+  if (!jobId) return; // not one of ours, or already handled
+  await chrome.storage.session.remove(key);
+  await removeJobFiles(jobId);
+}
+
+chrome.downloads.onChanged.addListener(({ id, state }) => {
+  if (state && state.current !== 'in_progress') void savingEnded(id);
+});
+
 // --- Message routing ---
 // Return undefined for messages another context owns (see onMessage).
 const ok = (): Reply => ({ ok: true });
@@ -102,18 +132,20 @@ onMessage((msg) => {
     case 'START_DOWNLOAD':
       return startJob(msg.job).then(ok);
 
-    case 'OFFSCREEN_SAVE':
-      // Offscreen documents have no chrome.downloads; it hands us a same-origin
-      // blob: URL. Replying only once the download has started keeps the
-      // document (and so the blob) alive until Chrome holds its own reference.
-      return chrome.downloads
-        .download({ url: msg.url, filename: msg.filename, saveAs: false })
-        .then(ok);
+    case 'SAVE_JOB_OUTPUT':
+      // A same-origin blob: URL of the job's file. Replying only once the
+      // download has started keeps the sender (and so the blob URL) alive
+      // until Chrome holds its own reference.
+      return saveJobOutput(msg.url, msg.filename, msg.jobId).then(ok);
 
-    case 'JOB_PROGRESS':
+    case 'JOB_PROGRESS': {
       // The side panel shows progress; here only the end of a job matters.
-      if (!isTerminal(msg.progress.phase)) return undefined;
-      return removeRefererRule(jobRuleId(msg.progress.jobId)).then(ok);
+      const { phase, jobId } = msg.progress;
+      if (!isTerminal(phase)) return undefined;
+      // A finished job's files go when its download ends (savingEnded).
+      const files = phase === 'done' ? undefined : removeJobFiles(jobId);
+      return Promise.all([removeRefererRule(jobRuleId(jobId)), files]).then(ok);
+    }
 
     default:
       return undefined;

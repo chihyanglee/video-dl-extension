@@ -18,8 +18,10 @@ export type Message =
   | { type: 'CANCEL_DOWNLOAD'; jobId: string }
   // service worker -> offscreen (acked with { ok: true } once the job is queued)
   | { type: 'OFFSCREEN_START'; job: DownloadJob }
-  // offscreen -> service worker (offscreen documents have no chrome.downloads)
-  | { type: 'OFFSCREEN_SAVE'; url: string; filename: string }
+  // offscreen or side panel -> service worker: download a job's finished file
+  // (a blob: URL of its OPFS file), then delete the job's files. Offscreen
+  // documents have no chrome.downloads, and only the worker outlives the copy.
+  | { type: 'SAVE_JOB_OUTPUT'; url: string; filename: string; jobId: string }
   // offscreen -> side panel (shows it) + service worker (cleans up on terminal
   // phases). The side panel sends the terminal one itself for a job whose
   // offscreen document died.

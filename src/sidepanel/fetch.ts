@@ -4,33 +4,15 @@ import { withRefererRule } from '../shared/request';
 // rule (shared/request.ts) so hotlink-protected CDNs answer; cookies ride on
 // credentials:'include'.
 
-export interface FetchBlobOptions {
-  signal?: AbortSignal;
-  /** Called as bytes arrive. `total` is 0 when the server didn't say. */
-  onProgress?: (received: number, total: number) => void;
-  /** Stop after about this many bytes (asked for with Range, and enforced). */
-  maxBytes?: number;
-}
-
-/** GET `url` into a Blob. */
-export function fetchBlob(
-  url: string,
-  referer: string | undefined,
-  { signal, onProgress, maxBytes = Infinity }: FetchBlobOptions = {},
-): Promise<Blob> {
+/** GET the first `maxBytes` (about: asked for with Range, and enforced) of
+ *  `url` into a Blob. */
+export function fetchBlob(url: string, referer: string | undefined, maxBytes: number): Promise<Blob> {
   return withRefererRule(url, referer, async () => {
-    const res = await fetch(url, {
-      credentials: 'include',
-      signal,
-      headers: Number.isFinite(maxBytes) ? { Range: `bytes=0-${maxBytes - 1}` } : undefined,
-    });
+    const res = await fetch(url, { credentials: 'include', headers: { Range: `bytes=0-${maxBytes - 1}` } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const type = res.headers.get('content-type') ?? 'application/octet-stream';
-    const total = Number(res.headers.get('content-length')) || 0;
-    if (!res.body) return res.blob(); // no stream available; can't track or cap
+    if (!res.body) return res.blob(); // no stream available; can't cap
 
-    // The chunks become one Blob at the end. Folding them into Blobs along the
-    // way is not reliable for big files: see fetchParts in offscreen/index.ts.
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = [];
     let received = 0;
@@ -39,7 +21,6 @@ export function fetchBlob(
       if (done) break;
       chunks.push(value);
       received += value.length;
-      onProgress?.(received, total);
     }
     // Stop the transfer if we quit early (the server ignored Range).
     void reader.cancel().catch(() => void 0);

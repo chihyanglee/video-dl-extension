@@ -15,7 +15,6 @@
     "serve:test": "python3 -m http.server 8080 --directory test"
   },
   "dependencies": {
-    "@ffmpeg/ffmpeg": "^0.12.10",
     "fast-xml-parser": "^5.12.1",
     "hls.js": "^1.7.5",
     "react": "^18.3.1",

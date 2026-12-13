@@ -5,7 +5,7 @@ import manifest from './src/manifest.config.ts';
 
 export default defineConfig({
   plugins: [react(), crx({ manifest })],
-  // ffmpeg.wasm: keep core assets unbundled/copied; serve from extension origin.
+  // ffmpeg.wasm core: copied as-is from public/, served from the extension origin.
   build: {
     target: 'esnext',
     rolldownOptions: {
@@ -21,9 +21,5 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     hmr: { port: 5173 },
-  },
-  optimizeDeps: {
-    // ffmpeg packages ship as ESM; let vite prebundle the wrapper but not core.
-    exclude: ['@ffmpeg/ffmpeg'],
   },
 });

@@ -29,6 +29,7 @@ const WORK = process.env.E2E_WORK ?? fs.mkdtempSync(path.join(os.tmpdir(), 'vide
 const WWW = path.join(WORK, 'www');
 const DOWNLOADS = path.join(WORK, 'downloads');
 const BIG = !!process.env.E2E_BIG;
+const BIG_GB = Number(process.env.E2E_BIG_GB) || 2.2; // size of the `big` stream
 const CHROME =
   process.env.CHROME_PATH ??
   [
@@ -73,7 +74,7 @@ function makeFixtures(names) {
   const cache = path.join(WORK, 'fixtures.json');
   if (process.env.E2E_KEEP && fs.existsSync(cache)) {
     const kept = JSON.parse(fs.readFileSync(cache, 'utf8'));
-    if (names.every((n) => kept.names.includes(n))) return kept.expected;
+    if (names.every((n) => kept.names.includes(n)) && kept.bigGb === BIG_GB) return kept.expected;
   }
   const dir = (name) => {
     const d = path.join(WWW, name);
@@ -144,12 +145,13 @@ function makeFixtures(names) {
     const big = dir('big');
     const one = path.join(WORK, 'big-one.ts');
     ffmpeg([...lavfi('1280x720', 10), '-c:v', 'libx264', '-preset', 'ultrafast', '-qp', '0', '-g', '60', '-c:a', 'aac', '-f', 'mpegts', one]);
-    ffmpeg(['-stream_loop', '105', '-i', one, '-c', 'copy', '-f', 'hls', '-hls_time', '10', '-hls_playlist_type', 'vod',
+    const plays = Math.max(1, Math.round((BIG_GB * 1e9) / fs.statSync(one).size));
+    ffmpeg(['-stream_loop', String(plays - 1), '-i', one, '-c', 'copy', '-f', 'hls', '-hls_time', '10', '-hls_playlist_type', 'vod',
       '-hls_segment_filename', 'seg%04d.ts', 'index.m3u8'], big);
     fs.rmSync(one);
     expected.big = packetCounts(path.join(big, 'index.m3u8'));
   }
-  fs.writeFileSync(cache, JSON.stringify({ names, expected }));
+  fs.writeFileSync(cache, JSON.stringify({ names, bigGb: BIG_GB, expected }));
   return expected;
 }
 
@@ -369,10 +371,23 @@ try {
   };
 
   // Every Referer rule is temporary; one still there after a job is a leak.
+  // (noRefererRules also checks for leftover job files.)
   const rules = () => panel.evaluate(() => chrome.declarativeNetRequest.getSessionRules());
+  // A job stages its files on disk (OPFS, src/shared/jobFiles.ts); any still
+  // there once its download is over are a leak of up to twice the video's size.
+  const jobFiles = () =>
+    panel.evaluate(async () => {
+      const jobs = await (await navigator.storage.getDirectory()).getDirectoryHandle('jobs').catch(() => null);
+      const names = [];
+      if (jobs) for await (const name of jobs.keys()) names.push(name);
+      return names;
+    });
   const noRefererRules = async () => {
     await until('the Referer rules to be removed', 5_000, async () => (await rules()).length === 0).catch(async () => {
       throw new Error(`Referer rule(s) left behind: ${JSON.stringify((await rules()).map((r) => [r.id, r.condition.urlFilter]))}`);
+    });
+    await until("the jobs' files to be deleted", 10_000, async () => (await jobFiles()).length === 0).catch(async () => {
+      throw new Error(`job files left behind: ${JSON.stringify(await jobFiles())}`);
     });
   };
 
@@ -392,6 +407,10 @@ try {
       const [item] = await panel.evaluate((p) => chrome.downloads.search({ filenameRegex: p }), pattern);
       if (item?.state === 'interrupted') throw new Error(`download interrupted: ${item.error}`);
       return item?.state === 'complete' && fs.existsSync(file);
+    }).catch(async (e) => {
+      const all = await panel.evaluate(() => chrome.downloads.search({}));
+      const seen = all.map((d) => `${path.basename(d.filename) || d.url.slice(0, 60)} ${d.state} ${d.error ?? ''}`);
+      throw new Error(`${e.message}; downloads: ${JSON.stringify(seen)}`);
     });
     const got = packetCounts(file);
     if (got.video !== want.video || got.audio !== want.audio) {

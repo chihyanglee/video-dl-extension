@@ -73,8 +73,9 @@ Three MV3 execution contexts, each with one job:
 │  Offscreen Document   │───────────────────▶│  Side Panel (React)       │
 │  (download worker)    │                    │  • stream list + badge    │
 │  fetch → decrypt →    │                    │  • lazy cached thumbnails │
-│  concat → ffmpeg.wasm │                    │  • hover mini-player      │
-│  → chrome.downloads   │                    │  • quality + progress     │
+│  file on disk (OPFS)  │                    │  • hover mini-player      │
+│  → ffmpeg.wasm → SW   │                    │  • quality + progress     │
+│  → chrome.downloads   │                    │                           │
 └──────────────────────┘                    └──────────────────────────┘
 ```
 
@@ -131,6 +132,7 @@ video-dl-extension/
    │  ├─ types.ts             # Detection, DownloadJob (source union), JobProgress
    │  ├─ messages.ts          # typed runtime message channel (Message, send, onMessage)
    │  ├─ storage.ts           # chrome.storage keys shared between contexts
+   │  ├─ jobFiles.ts          # a download job's files on disk (OPFS)
    │  ├─ request.ts           # Referer rewrite (declarativeNetRequest) + auth headers
    │  ├─ m3u8.ts              # HLS manifest parser (master/media/keys/endlist)
    │  ├─ mpd.ts               # DASH MPD parser + segment-URL builder
@@ -144,9 +146,10 @@ video-dl-extension/
    ├─ offscreen/
    │  ├─ offscreen.html
    │  ├─ index.ts             # job queue: fetch tracks (HLS / DASH) → mux → save
-   │  ├─ fetcher.ts           # fetch with retry/backoff + bounded concurrency
+   │  ├─ fetcher.ts           # fetch with retry/backoff + byte ranges
    │  ├─ decrypt.ts           # AES-128-CBC (Web Crypto) + IV derivation
-   │  └─ ffmpeg.ts            # ffmpeg.wasm load + mux to MP4
+   │  ├─ ffmpeg.ts            # muxToMp4: one remux in a fresh worker
+   │  └─ mux-worker.ts        # ffmpeg.wasm reading/writing the job's files
    └─ sidepanel/
       ├─ index.html
       ├─ main.tsx
@@ -156,7 +159,7 @@ video-dl-extension/
       ├─ StreamRow.tsx        # row: thumbnail, quality, download, progress
       ├─ DebugPanel.tsx       # dev-mode inspector: probe + manifest viewer
       ├─ HoverPreview.tsx     # on-hover mini-player (hls.js / native)
-      ├─ fetch.ts             # fetchBlob / probe (with the page's Referer)
+      ├─ fetch.ts             # fetchBlob (thumbnails) / probe, with the page's Referer
       ├─ thumbnail.ts         # poster frame: <video> → canvas → dataURL
       ├─ thumbnail-cache.ts   # bounded thumbnail cache (storage.local)
       └─ styles.css
@@ -213,7 +216,7 @@ To test the AES-128 path, append your own encrypted VOD URL:
 
 ### Unit tests
 
-Pure logic is unit-tested with **vitest** (`pnpm test run`) — 49 tests across
+Pure logic is unit-tested with **vitest** (`pnpm test run`) — 46 tests across
 7 files:
 
 - **HLS parser** (`m3u8.test.ts`, 13) — master/media classification, variant
@@ -227,9 +230,9 @@ Pure logic is unit-tested with **vitest** (`pnpm test run`) — 49 tests across
 - **Decryption** (`decrypt.test.ts`, 5) — AES-128-CBC round-trip and IV
   derivation (explicit IV + sequence-number default).
 - **Detection store** (`store.test.ts`, 7) — atomic, serialized writes.
-- **Fetch helpers** (`fetcher.test.ts`, 5; `sidepanel/fetch.test.ts`, 6) —
-  bounded concurrency, byte ranges (incl. servers that ignore `Range`), byte
-  caps, probing without downloading the body.
+- **Fetch helpers** (`fetcher.test.ts`, 2; `sidepanel/fetch.test.ts`, 6) —
+  byte ranges (incl. servers that ignore `Range`), byte caps, probing without
+  downloading the body.
 - **Thumbnail cache** (`thumbnail-cache.test.ts`, 3).
 
 ### End-to-end test
@@ -252,24 +255,26 @@ Chrome (`CHROME_PATH` overrides the lookup) and `ffmpeg` + `ffprobe` on PATH.
 | `cancel-early` | cancelling before the offscreen document exists |
 | `crash` | the offscreen document dies mid-job: the panel reports it, a retry works |
 | `panel-close` | the panel goes away mid-thumbnail without leaving a `Referer` rule |
-| `big` (opt-in) | a 2.2 GB stream: cancel mid-remux with a job queued behind it, then a full download with the service worker stopped half-way |
+| `big` (opt-in) | a 2.2 GB stream (`E2E_BIG_GB` to change): cancel mid-remux with a job queued behind it, then a full download with the service worker stopped half-way |
 
 Cases also check that the offscreen document closed itself and that no
-`Referer` rule was left behind. The opt-in case is slow and needs ~8 GB of disk:
+`Referer` rule or job file was left behind. The opt-in case is slow and needs
+about 4× the stream's size in free disk:
 `E2E_BIG=1 E2E_WORK=<dir on a real disk> pnpm e2e big`.
 
 ---
 
 ## Known limitations (accepted for MVP)
 
-- **Memory ceiling:** the fetched segments are held in memory until the track is
-  complete, and ffmpeg.wasm keeps the finished output in memory until the remux
-  ends, so peak memory is a bit over twice the size of the video (measured:
-  ~5 GiB for a 2.2 GB download). Very long streams can still
-  exhaust the offscreen document; the side panel then reports the download as
-  stopped. Streams of 1.5 GiB and up are saved as a
-  fragmented MP4 (plays everywhere; a few older tools mishandle fMP4). A future
-  phase can stream to disk via the File System Access API.
+- **Disk space:** a download is staged on disk (the extension's private
+  storage) before Chrome copies it into Downloads, so it needs about twice the
+  video's size free. Memory stays small: Chrome peaked at 4.4 GiB in all
+  for an 8.8 GB download, where holding it in memory had needed over 8 GiB.
+- **Direct files need the side panel open** until they finish downloading (the
+  panel fetches them itself, to send the page's `Referer`).
+- **MP4 index at the end:** the saved MP4 has its index (`moov`) after the
+  media. Every player handles that for a local file; to stream it from a web
+  server, run `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4`.
 - **Output location:** files save only to the browser Downloads folder (MV3
   sandbox).
 - **Header expiry:** request headers captured at detection time may expire before

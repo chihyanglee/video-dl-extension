@@ -13,6 +13,13 @@ export function tabIdOfDetectionsKey(key: string): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
+/**
+ * storage.session — the job id whose output (shared/jobFiles.ts) Chrome is
+ * copying into Downloads as this download; the service worker deletes the
+ * job's files when the download ends.
+ */
+export const savingKey = (downloadId: number): string => `saving:${downloadId}`;
+
 /** storage.local — boolean. The side panel's pause button writes it; the
  *  detector (background/detect.ts) reads it. */
 export const PAUSE_KEY = 'detectPaused';

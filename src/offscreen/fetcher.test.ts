@@ -1,41 +1,5 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
-import { fetchBytes, mapPool } from './fetcher';
-
-const tick = () => new Promise<void>((r) => setTimeout(r, 1));
-
-describe('mapPool', () => {
-  it('keeps input order and never exceeds the limit', async () => {
-    let inFlight = 0;
-    let peak = 0;
-    const out = await mapPool([5, 1, 4, 2, 3, 0, 6], 3, async (n, i) => {
-      peak = Math.max(peak, ++inFlight);
-      for (let k = 0; k < n; k++) await tick(); // later items can finish first
-      inFlight--;
-      return `${i}:${n}`;
-    });
-    expect(out).toEqual(['0:5', '1:1', '2:4', '3:2', '4:3', '5:0', '6:6']);
-    expect(peak).toBe(3);
-  });
-
-  it('rejects with the first error and starts nothing new after it', async () => {
-    const started: number[] = [];
-    await expect(
-      mapPool([0, 1, 2, 3, 4, 5], 2, async (n) => {
-        started.push(n);
-        await tick();
-        if (n === 1) throw new Error('boom');
-        return n;
-      }),
-    ).rejects.toThrow('boom');
-    await tick();
-    await tick();
-    expect(started.length).toBeLessThan(6);
-  });
-
-  it('handles an empty list', async () => {
-    expect(await mapPool([], 4, async () => 1)).toEqual([]);
-  });
-});
+import { fetchBytes } from './fetcher';
 
 describe('fetchBytes with a byte range', () => {
   afterEach(() => vi.unstubAllGlobals());

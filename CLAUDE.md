@@ -29,10 +29,10 @@ Needs Node ≥ 22.12 (vitest 5). Load `dist/` as an unpacked extension at
 ### Verifying a change
 
 - **Unit tests (vitest)** cover the pure modules: the parsers (`shared/m3u8.ts`,
-  `shared/mpd.ts`), AES (`offscreen/decrypt.ts`), `offscreen/fetcher.ts`
-  (`mapPool`), `background/store.ts`, `sidepanel/fetch.ts`, and the thumbnail
-  cache. Add a `*.test.ts` beside the module. Prefer a unit test for any change
-  to parsing or crypto.
+  `shared/mpd.ts`), AES (`offscreen/decrypt.ts`), `offscreen/fetcher.ts`,
+  `background/store.ts`, `sidepanel/fetch.ts`, and the thumbnail cache. Add a
+  `*.test.ts` beside the module. Prefer a unit test for any change to parsing
+  or crypto.
 - **End-to-end (`e2e/run.mjs`)** loads `dist/` into headless Chrome, serves
   generated fixtures from localhost, clicks through the real side panel, and
   checks each saved file with ffprobe. Run it for anything that touches
@@ -43,14 +43,17 @@ Needs Node ≥ 22.12 (vitest 5). Load `dist/` as an unpacked extension at
   segment 404s mid-job, with a job queued behind), `cancel-early` (cancel before
   the offscreen document exists), `crash` (the offscreen document dies mid-job),
   `panel-close` (the panel goes away mid-thumbnail). Cases check that the
-  offscreen document closed and that no Referer rule is left behind. It needs
+  offscreen document closed and that no Referer rule or job file is left
+  behind. It needs
   Chrome and `ffmpeg` + `ffprobe` on PATH.
 - A fix for a race or lifecycle bug gets an E2E case that fails without it (the
   `/slow/` fixture route holds segments back so a test can act mid-job).
-- `E2E_BIG=1 E2E_WORK=<dir on a real disk> pnpm e2e big` adds a 2.2 GB stream:
-  cancel mid-remux with a job queued behind it, then a full download with the
-  service worker stopped half-way. Slow and needs ~8 GB of disk; run it when you
-  touch `offscreen/ffmpeg.ts`, the job queue, or memory handling.
+- `E2E_BIG=1 E2E_WORK=<dir on a real disk> pnpm e2e big` adds a 2.2 GB stream
+  (`E2E_BIG_GB=9` for a bigger one): cancel mid-remux with a job queued behind
+  it, then a full download with the service worker stopped half-way. Slow, and
+  needs about 4× the stream's size in free disk; run it when you touch
+  `offscreen/`, `shared/jobFiles.ts`, or the job queue. `E2E_KEEP=1` keeps the
+  work dir, and the next run with the same `E2E_WORK` reuses its fixtures.
 
 ## Architecture
 
@@ -69,10 +72,12 @@ mid-download, so it holds **no state in memory** and does no heavy work.
 **`src/offscreen/` — offscreen document.** Runs HLS/DASH download jobs (it
 survives long work and has Workers). Created by the service worker for a job;
 closes itself when its queue is empty.
-- `index.ts` — job queue + pipeline: fetch tracks → `muxToMp4` → save.
-- `fetcher.ts` — `fetchBytes` (retries) and `mapPool` (bounded concurrency).
+- `index.ts` — job queue + pipeline: fetch tracks into files (`fetchToFile`) →
+  `muxToMp4` → save.
+- `fetcher.ts` — `fetchBytes` (retries, byte ranges).
 - `decrypt.ts` — AES-128-CBC and IV derivation.
-- `ffmpeg.ts` — ffmpeg.wasm: `muxToMp4(inputs, signal)`.
+- `ffmpeg.ts` — `muxToMp4(dir, inputs, output, signal)`: one remux in a fresh
+  `mux-worker.ts`, which runs ffmpeg.wasm on the job's files directly.
 
 **`src/sidepanel/` — React UI.**
 - `App.tsx` — layout: header buttons, Downloads section, Detected list.
@@ -81,13 +86,14 @@ closes itself when its queue is empty.
   downloads itself; fails jobs whose offscreen document died.
 - `StreamRow.tsx` — one row. `HoverPreview.tsx` — hover mini-player.
   `DebugPanel.tsx` — dev-mode inspector.
-- `fetch.ts` — `fetchBlob` / `probe`. `thumbnail.ts` + `thumbnail-cache.ts` —
-  poster frames, cached in `storage.local`.
+- `fetch.ts` — `fetchBlob` (the start of a file, for thumbnails) / `probe`.
+  `thumbnail.ts` + `thumbnail-cache.ts` — poster frames, cached in
+  `storage.local`.
 
 **`src/shared/`** — `types.ts` (`Detection`, `DownloadJob`, `JobProgress`),
 `messages.ts` (the `Message` union, `send`, `onMessage`), `storage.ts` (shared
-storage keys), `request.ts` (Referer rules, `authHeaders`), `m3u8.ts`, `mpd.ts`,
-`file.ts`, `hash.ts`.
+storage keys), `jobFiles.ts` (a job's files on disk), `request.ts` (Referer
+rules, `authHeaders`), `m3u8.ts`, `mpd.ts`, `file.ts`, `hash.ts`.
 
 ### How data moves
 
@@ -103,8 +109,12 @@ that key. Writing the list *is* the notification; there is nothing to broadcast.
 3. Offscreen document queues the job (one at a time) and broadcasts
    `JOB_PROGRESS`. The panel shows it; the service worker acts only on a
    terminal phase, removing the Referer rule.
-4. Offscreen sends `OFFSCREEN_SAVE` with a blob URL; the service worker calls
-   `chrome.downloads` (offscreen documents don't have it).
+4. The tracks and the output are files in `jobs/<jobId>/` on disk (OPFS,
+   `shared/jobFiles.ts`). Offscreen sends `SAVE_JOB_OUTPUT` with a blob URL of
+   the output; the service worker calls `chrome.downloads` (offscreen documents
+   don't have it) and deletes the job's files when that download ends. It also
+   deletes them on a failed/cancelled job's terminal `JOB_PROGRESS`, and all of
+   them at browser startup.
 5. Cancel goes panel → offscreen directly (`CANCEL_DOWNLOAD`). The panel
    repeats it when the job next shows signs of life, because a cancel sent
    before the offscreen document exists reaches nobody.
@@ -113,8 +123,9 @@ Nothing reports the end of a job whose offscreen document died (out of memory),
 so the panel checks for the document after a quiet spell and fails the job
 itself (`useJobs`).
 
-**A direct file** never becomes a `DownloadJob`: `useJobs` fetches it in the
-panel (`fetchBlob`, with a Referer rule) and saves the Blob.
+**A direct file** never becomes a `DownloadJob`: `useJobs.saveFile` fetches it
+in the panel (with a Referer rule), streams it into a job file on disk, and
+sends `SAVE_JOB_OUTPUT` like the offscreen document does.
 
 **Messages.** `runtime.sendMessage` broadcasts to every context but the sender,
 so nothing is relayed. An `onMessage` handler must return `undefined` for a
@@ -129,17 +140,19 @@ real owner.
 - **`store.ts` is the only writer of detections**, and decisions happen inside
   the `mutateDetections` callback, never on a list read earlier (stale reads
   dropped renditions before).
-- **One Blob at the end, not a Blob per segment.** Fetched parts stay
-  `Uint8Array`s and become a single `Blob` when the track is complete
-  (`fetchParts`, `fetchBlob`). Turning each part into a Blob as it arrives looks
-  like a free memory win and is not: past ~2 GiB, Chrome 159 returns unreadable
-  Blobs (`NotReadableError`) on most runs. Check any change here with the `big`
-  E2E case, several times — it failed about 7 runs in 8, not every time.
-- **`Worker.postMessage` caps an ArrayBuffer at `0x7fe00000` bytes (~2 GiB)**
-  ("ArrayBuffer/ArrayBufferView size exceeds the supported range"). ffmpeg.wasm's
-  `writeFile`/`readFile` each go through one, so `muxToMp4` mounts inputs as
-  Blobs on WORKERFS and, for ≥ 1.5 GiB inputs, reads the output back in
-  fragmented-MP4 pieces. Don't reintroduce a single big buffer there.
+- **Media bytes go to disk, never into memory as a whole.** Downloads can be
+  bigger than the memory Chrome gives a page (8.7 GB failed with "RangeError:
+  Array buffer allocation failed"). Segments are appended to OPFS files as they
+  arrive; ffmpeg reads those files and writes its output to OPFS itself; Chrome
+  copies the output into Downloads. Everything that was tried in memory failed
+  past some size:
+  - one `Worker.postMessage` per ffmpeg read/write: rejects any ArrayBuffer over
+    `0x7fe00000` bytes ("ArrayBuffer/ArrayBufferView size exceeds the
+    supported range");
+  - a Blob per segment: past ~2 GiB, Chrome 159 returns unreadable Blobs
+    (`NotReadableError`) on about 7 runs in 8;
+  - all segments as byte arrays: peak memory over twice the video's size.
+  Verify changes here with the `big` E2E case, and run it more than once.
 - **Referer rules have one implementation: `shared/request.ts`.** `fetch` drops
   `Referer` (and `Cookie` / `User-Agent` / `Origin`), and hotlink-protected CDNs
   (e.g. phncdn) 403 without it — which breaks detection, thumbnails, preview and
@@ -163,15 +176,24 @@ real owner.
 - **Single-threaded ffmpeg core** — avoids `SharedArrayBuffer` / COOP-COEP. Fine
   because we only remux (`-c copy`). If you ever add re-encoding you must revisit
   threading + cross-origin isolation.
-- **ffmpeg core must be the ESM build.** Vite bundles `@ffmpeg/ffmpeg`'s worker as
-  a *module* worker, where `importScripts` is unavailable; it falls back to
-  `import(coreURL).default`. The UMD core has no default export and fails with
-  "failed to import ffmpeg-core.js" — ship `@ffmpeg/core` `dist/esm/ffmpeg-core.js`
-  (see the note in `src/offscreen/ffmpeg.ts`).
+- **ffmpeg core must be the ESM build.** `mux-worker.ts` is a *module* worker,
+  where `importScripts` is unavailable, so it loads the core with
+  `import(coreURL).default`. The UMD core has no default export — ship
+  `@ffmpeg/core` `dist/esm/ffmpeg-core.js`. (We use the core directly; the
+  `@ffmpeg/ffmpeg` wrapper has no way to write to a file on disk.)
+- **ffmpeg's output is an Emscripten device** backed by an OPFS
+  `FileSystemSyncAccessHandle` — a synchronous API that only a dedicated worker
+  can open. Because the device node already exists, ffmpeg needs `-y`.
 - **A running ffmpeg can only be stopped by terminating its worker**
-  (`muxToMp4` does this on abort; the next job loads a fresh one).
+  (`muxToMp4` does this on abort; every remux gets a fresh worker).
 - **`chrome.downloads` is unavailable in offscreen documents** — hence
-  `OFFSCREEN_SAVE`.
+  `SAVE_JOB_OUTPUT`.
+- **No declarativeNetRequest rule applies to the download manager's requests**,
+  and `chrome.downloads.download({ headers })` refuses `Referer` ("Unsafe
+  request header name"). So a hotlink-protected file can't be handed to
+  `chrome.downloads` by URL; we fetch it ourselves and hand over a blob: URL.
+- **A download from a Blob with no MIME type is renamed `.txt`.** An OPFS
+  `File` gets its type from its name: give job files a real extension.
 - **Offscreen document isn't manifest-discoverable.** It's created at runtime, so
   it's declared as an explicit build input in `vite.config.ts`
   (`build.rolldownOptions.input.offscreen` — Vite 8 bundles with Rolldown). If
