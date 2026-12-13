@@ -35,8 +35,12 @@ function segmentProgress(job: DownloadJob, from: number, to: number) {
 
 /**
  * Fetch `refs` (a few at a time) and join them, in order, into one Blob.
- * Each part becomes a Blob the moment it arrives, so the bytes move to Chrome's
- * blob storage (which can page to disk) and never pile up in this page's heap.
+ *
+ * The parts are held as byte arrays and become ONE Blob at the end. Making a
+ * Blob per part as it arrives would spare this page's heap, but it is not
+ * reliable: past ~2 GiB of such Blobs, Chrome 159 hands back unreadable ones
+ * (NotReadableError / "network error" on read, on most runs of the `big` E2E
+ * case). One Blob from the arrays passed every run.
  */
 async function fetchParts(
   job: DownloadJob,
@@ -50,9 +54,9 @@ async function fetchParts(
     const bytes = await decrypt(await fetchBytes(ref, job.headers, signal), ref, i);
     signal.throwIfAborted(); // the job ended while this part was in flight
     onProgress(++fetched, refs.length);
-    return new Blob([bytes as BlobPart]);
+    return bytes;
   });
-  return new Blob(parts);
+  return new Blob(parts as BlobPart[]);
 }
 
 async function fetchText(job: DownloadJob, url: string, signal: AbortSignal): Promise<string> {

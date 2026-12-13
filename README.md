@@ -262,10 +262,10 @@ Cases also check that the offscreen document closed itself and that no
 
 ## Known limitations (accepted for MVP)
 
-- **Memory ceiling:** segments go to Chrome's blob storage as they arrive (it
-  can page to disk), but ffmpeg.wasm keeps the finished output in memory until
-  the remux ends, so peak memory is roughly the size of the video plus overhead
-  (measured: ~3.8 GiB for a 2.2 GB download). Very long streams can still
+- **Memory ceiling:** the fetched segments are held in memory until the track is
+  complete, and ffmpeg.wasm keeps the finished output in memory until the remux
+  ends, so peak memory is a bit over twice the size of the video (measured:
+  ~5 GiB for a 2.2 GB download). Very long streams can still
   exhaust the offscreen document; the side panel then reports the download as
   stopped. Streams of 1.5 GiB and up are saved as a
   fragmented MP4 (plays everywhere; a few older tools mishandle fMP4). A future

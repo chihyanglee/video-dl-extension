@@ -31,9 +31,9 @@ function mockFetch(stream: ReadableStream<Uint8Array>, headers: Record<string, s
 afterEach(() => vi.unstubAllGlobals());
 
 describe('fetchBlob', () => {
-  it('returns the whole body in order, across flushes, and reports progress', async () => {
+  it('returns the whole body in order and reports progress', async () => {
     const MB = 2 ** 20;
-    const b = body(40, MB); // 40 MiB → more than two 16 MiB flushes
+    const b = body(40, MB);
     mockFetch(b.stream, { 'content-length': String(40 * MB), 'content-type': 'video/mp4' });
     const seen: number[] = [];
     const blob = await fetchBlob('https://h/v.mp4', undefined, { onProgress: (r, t) => seen.push(r / t) });

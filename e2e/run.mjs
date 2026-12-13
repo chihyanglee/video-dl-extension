@@ -10,7 +10,8 @@
 // Env: E2E_WORK   scratch dir (default: a fresh one under the OS temp dir; point
 //                 it at a real disk for E2E_BIG — it needs ~8 GB and /tmp is
 //                 often RAM-backed)
-//      E2E_KEEP   keep the scratch dir afterwards
+//      E2E_KEEP   keep the scratch dir afterwards; the next run with the same
+//                 E2E_WORK then reuses its fixtures (the slow part of `big`)
 //      E2E_DEBUG  log every console line from the service worker / offscreen doc
 //      E2E_HEADED show the browser
 import { execFileSync } from 'node:child_process';
@@ -69,6 +70,11 @@ function packetCounts(file) {
 // expected answer for all of them: a download that drops, duplicates or fails
 // to decrypt anything shows up as a mismatch.
 function makeFixtures(names) {
+  const cache = path.join(WORK, 'fixtures.json');
+  if (process.env.E2E_KEEP && fs.existsSync(cache)) {
+    const kept = JSON.parse(fs.readFileSync(cache, 'utf8'));
+    if (names.every((n) => kept.names.includes(n))) return kept.expected;
+  }
   const dir = (name) => {
     const d = path.join(WWW, name);
     fs.mkdirSync(d, { recursive: true });
@@ -126,8 +132,7 @@ function makeFixtures(names) {
   ffmpeg(['-i', src, '-map', '0:v', '-map', '0:a', '-c', 'copy', '-f', 'dash',
     '-seg_duration', '4', '-use_template', '1', '-use_timeline', '1', 'manifest.mpd'], dir('dash'));
 
-  // Direct file: ~45 MB, so the panel's fetch crosses several of its 16 MiB
-  // flushes and the thumbnail has to work from just the start of the file.
+  // Direct file, bigger than the 16 MiB its thumbnail is allowed to fetch.
   const file = path.join(dir('file'), 'video.mp4');
   ffmpeg([...lavfi('1280x720', 30), '-c:v', 'libx264', '-preset', 'ultrafast', '-qp', '1', '-pix_fmt', 'yuv420p',
     '-g', '60', '-c:a', 'aac', '-movflags', '+faststart', file]);
@@ -144,6 +149,7 @@ function makeFixtures(names) {
     fs.rmSync(one);
     expected.big = packetCounts(path.join(big, 'index.m3u8'));
   }
+  fs.writeFileSync(cache, JSON.stringify({ names, expected }));
   return expected;
 }
 
@@ -245,6 +251,7 @@ const expected = makeFixtures(names);
 // Point the profile's download folder at DOWNLOADS. (CDP's
 // Browser.setDownloadBehavior would also work, but it renames every file to a
 // GUID, hiding the filename the extension chose.)
+for (const stale of [DOWNLOADS, path.join(WORK, 'profile')]) fs.rmSync(stale, { recursive: true, force: true });
 fs.mkdirSync(DOWNLOADS, { recursive: true });
 fs.mkdirSync(path.join(WORK, 'profile/Default'), { recursive: true });
 fs.writeFileSync(
@@ -350,12 +357,15 @@ try {
   // Chrome stops an idle extension service worker after ~30 s, whatever the
   // rest of the extension is doing. Stop it now; the next event restarts it.
   const stopServiceWorker = async () => {
+    // Ask Chrome which worker instance is running, so this can't pass just
+    // because Puppeteer's target list missed it. (A job's progress messages
+    // restart the worker at once: wait for this instance to go, not for none.)
+    const instance = () =>
+      panel.evaluate(() => chrome.runtime.getContexts({ contextTypes: ['BACKGROUND'] }).then((c) => c[0]?.contextId ?? null));
+    const before = await instance();
     const target = browser.targets().find((t) => t.type() === 'service_worker' && t.url().startsWith(`chrome-extension://${id}/`));
     if (target) await (await target.worker()).close();
-    // Ask Chrome, not Puppeteer's target list: this can't pass just because the lookup above missed.
-    await until('the service worker to stop', 5_000, () =>
-      panel.evaluate(() => chrome.runtime.getContexts({ contextTypes: ['BACKGROUND'] }).then((c) => c.length === 0)),
-    );
+    await until('the service worker to stop', 5_000, async () => before === null || (await instance()) !== before);
   };
 
   // Every Referer rule is temporary; one still there after a job is a leak.
@@ -444,7 +454,11 @@ try {
     await inRow(small, 'rename', 'e2e-queued');
     await inRow(c.url, 'button.dl');
     await inRow(small, 'button.dl');
-    await until('the big job to reach remux', 10 * 60_000, async () => (await row(c.url)).phase?.startsWith('remux'));
+    await until('the big job to reach remux', 10 * 60_000, async () => {
+      const r = await row(c.url);
+      if (r.error || r.saved) throw new Error(`the big job ended before its remux: ${JSON.stringify(r)}`);
+      return r.phase?.startsWith('remux');
+    });
     await inRow(c.url, '.progress button'); // cancel
     await until('the big job to show as cancelled', 30_000, async () => idle(await row(c.url)));
     const queued = await until('the queued job to finish', 60_000, async () => {

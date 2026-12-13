@@ -12,10 +12,6 @@ export interface FetchBlobOptions {
   maxBytes?: number;
 }
 
-// Received chunks are folded into a Blob this often, so a large download sits
-// in Chrome's blob storage (which can page to disk), not in this page's heap.
-const FLUSH_BYTES = 16 * 2 ** 20;
-
 /** GET `url` into a Blob. */
 export function fetchBlob(
   url: string,
@@ -33,27 +29,21 @@ export function fetchBlob(
     const total = Number(res.headers.get('content-length')) || 0;
     if (!res.body) return res.blob(); // no stream available; can't track or cap
 
+    // The chunks become one Blob at the end. Folding them into Blobs along the
+    // way is not reliable for big files: see fetchParts in offscreen/index.ts.
     const reader = res.body.getReader();
-    const flushed: Blob[] = [];
-    let pending: Uint8Array[] = [];
-    let pendingBytes = 0;
+    const chunks: Uint8Array[] = [];
     let received = 0;
     while (received < maxBytes) {
       const { done, value } = await reader.read();
       if (done) break;
-      pending.push(value);
-      pendingBytes += value.length;
+      chunks.push(value);
       received += value.length;
-      if (pendingBytes >= FLUSH_BYTES) {
-        flushed.push(new Blob(pending as BlobPart[]));
-        pending = [];
-        pendingBytes = 0;
-      }
       onProgress?.(received, total);
     }
     // Stop the transfer if we quit early (the server ignored Range).
     void reader.cancel().catch(() => void 0);
-    return new Blob([...flushed, ...pending] as BlobPart[], { type });
+    return new Blob(chunks as BlobPart[], { type });
   });
 }
 

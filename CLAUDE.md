@@ -129,9 +129,12 @@ real owner.
 - **`store.ts` is the only writer of detections**, and decisions happen inside
   the `mutateDetections` callback, never on a list read earlier (stale reads
   dropped renditions before).
-- **Blobs, not buffers.** Media bytes become a `Blob` as soon as they arrive
-  (`fetchParts`, `fetchBlob`) so Chrome can page them to disk. Don't collect
-  segments in an array of `Uint8Array`s or concatenate them into one buffer.
+- **One Blob at the end, not a Blob per segment.** Fetched parts stay
+  `Uint8Array`s and become a single `Blob` when the track is complete
+  (`fetchParts`, `fetchBlob`). Turning each part into a Blob as it arrives looks
+  like a free memory win and is not: past ~2 GiB, Chrome 159 returns unreadable
+  Blobs (`NotReadableError`) on most runs. Check any change here with the `big`
+  E2E case, several times — it failed about 7 runs in 8, not every time.
 - **`Worker.postMessage` caps an ArrayBuffer at `0x7fe00000` bytes (~2 GiB)**
   ("ArrayBuffer/ArrayBufferView size exceeds the supported range"). ffmpeg.wasm's
   `writeFile`/`readFile` each go through one, so `muxToMp4` mounts inputs as

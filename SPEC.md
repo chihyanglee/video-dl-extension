@@ -304,17 +304,18 @@ interface DownloadJob {
 - **Retry**: 3 attempts per segment, exponential backoff (250ms × 2ⁿ), then fail job.
 - **Progress**: report `fetched/total` segments during fetch phase, then a
   remux phase (indeterminate or ffmpeg progress callback).
-- **Memory ceiling**: every segment becomes a `Blob` the moment it is fetched
-  (Chrome can page blobs to disk), and the joined Blob is handed to ffmpeg.wasm
-  on a read-only WORKERFS mount, never as one buffer: `Worker.postMessage`
-  rejects any ArrayBuffer over `0x7fe00000` bytes (~2 GiB, measured in Chrome
-  159). Outputs from ≥ 1.5 GiB of input are written as a fragmented MP4 in
-  ~30 s pieces (segment muxer, `individual_header_trailer=0`) and concatenated
-  back into one Blob; smaller ones stay a regular `+faststart` MP4. ffmpeg still
-  holds the whole output in its in-memory FS until the remux ends, so peak
-  memory ≈ output size plus overhead (measured ~3.8 GiB for a 2.2 GB stream,
-  down from ~5.0 GiB when segments were kept as byte arrays). Stream-to-disk via
-  File System Access remains deferred.
+- **Memory ceiling**: fetched segments are held as byte arrays and joined into
+  one `Blob` when the track is complete; the Blob is handed to ffmpeg.wasm on a
+  read-only WORKERFS mount, never as one buffer: `Worker.postMessage` rejects
+  any ArrayBuffer over `0x7fe00000` bytes (~2 GiB, measured in Chrome 159).
+  Outputs from ≥ 1.5 GiB of input are written as a fragmented MP4 in ~30 s
+  pieces (segment muxer, `individual_header_trailer=0`) and concatenated back
+  into one Blob; smaller ones stay a regular `+faststart` MP4. Peak memory is a
+  bit over twice the stream's size (measured ~5 GiB for 2.2 GB): the segments,
+  plus the output in ffmpeg's in-memory FS. **Tried and rejected:** making a
+  Blob per segment as it arrives (peak ~3.8 GiB) — past ~2 GiB Chrome 159
+  returned unreadable Blobs on most runs. Stream-to-disk via File System Access
+  remains deferred.
 - **Cancellation**: side panel can cancel a job → offscreen aborts fetches and
   terminates the ffmpeg worker (the only way to stop a running remux); a queued
   job behind it then runs on a fresh ffmpeg.
