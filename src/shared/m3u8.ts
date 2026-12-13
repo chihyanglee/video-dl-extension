@@ -30,10 +30,10 @@ export interface MasterPlaylist {
   variants: Variant[];
 }
 
-export interface KeyInfo {
-  method: 'NONE' | 'AES-128' | 'SAMPLE-AES' | string;
-  uri?: string; // absolute
-  iv?: string; // hex with 0x prefix, as in manifest
+/** The AES-128 key a segment is encrypted with (the #EXT-X-KEY in effect). */
+export interface SegmentKey {
+  uri: string; // absolute
+  iv?: string; // hex with 0x prefix, as in the manifest; absent → the IV is the segment's media sequence number
 }
 
 /** A segment (or init) reference. `byteRange` is set for CMAF single-file
@@ -41,6 +41,7 @@ export interface KeyInfo {
 export interface SegmentRef {
   url: string; // absolute
   byteRange?: { offset: number; length: number };
+  key?: SegmentKey; // set when AES-128 encrypted; keys can rotate mid-playlist
 }
 
 export interface MediaPlaylist {
@@ -49,9 +50,8 @@ export interface MediaPlaylist {
   initSegment?: SegmentRef; // from #EXT-X-MAP (URI + optional BYTERANGE)
   durationSec: number; // sum of #EXTINF
   endlist: boolean; // #EXT-X-ENDLIST present (VOD)
-  key?: KeyInfo;
-  encryption: Encryption;
-  mediaSequence: number; // #EXT-X-MEDIA-SEQUENCE (default 0); used for default IV
+  encryption: Encryption; // worst case over every #EXT-X-KEY in the playlist
+  mediaSequence: number; // #EXT-X-MEDIA-SEQUENCE (default 0); segment i has sequence mediaSequence + i
 }
 
 /** Parse an `#EXT-X-BYTERANGE` value `<length>[@<offset>]`. */
@@ -125,19 +125,14 @@ export function parseMaster(text: string, baseUrl: string): MasterPlaylist {
   return { kind: 'master', variants };
 }
 
-function classifyEncryption(method?: string): Encryption {
-  if (!method || method === 'NONE') return 'none';
-  if (method === 'AES-128') return 'aes-128';
-  return 'unsupported-drm'; // SAMPLE-AES, etc.
-}
-
 export function parseMedia(text: string, baseUrl: string): MediaPlaylist {
   const lines = text.split(/\r?\n/);
   const segments: SegmentRef[] = [];
   let durationSec = 0;
   let endlist = false;
   let initSegment: SegmentRef | undefined;
-  let key: KeyInfo | undefined;
+  let key: SegmentKey | undefined; // key in effect for the segments that follow
+  let encryption: Encryption = 'none';
   let mediaSequence = 0;
   // #EXT-X-BYTERANGE applies to the *next* segment line. When its @offset is
   // omitted, the range starts where the previous sub-range of the same URL
@@ -165,6 +160,7 @@ export function parseMedia(text: string, baseUrl: string): MediaPlaylist {
         const url = resolveUrl(baseUrl, attrs['URI']);
         const br = attrs['BYTERANGE'] ? parseByteRange(attrs['BYTERANGE']) : undefined;
         initSegment = { url };
+        if (key) initSegment.key = key; // a MAP after an AES-128 KEY is encrypted with it (RFC 8216 §4.3.2.5)
         if (br) {
           const offset = br.offset ?? 0;
           initSegment.byteRange = { offset, length: br.length };
@@ -172,12 +168,19 @@ export function parseMedia(text: string, baseUrl: string): MediaPlaylist {
         }
       }
     } else if (line.startsWith('#EXT-X-KEY')) {
+      // Applies to every following segment until the next #EXT-X-KEY: a new
+      // key (rotation), or METHOD=NONE for a clear stretch.
       const attrs = parseAttributes(line.slice(line.indexOf(':') + 1));
-      key = {
-        method: attrs['METHOD'] || 'NONE',
-        uri: attrs['URI'] ? resolveUrl(baseUrl, attrs['URI']) : undefined,
-        iv: attrs['IV'],
-      };
+      const method = attrs['METHOD'] || 'NONE';
+      key =
+        method === 'AES-128' && attrs['URI']
+          ? { uri: resolveUrl(baseUrl, attrs['URI']), iv: attrs['IV'] }
+          : undefined;
+      if (method === 'AES-128') {
+        if (encryption === 'none') encryption = 'aes-128';
+      } else if (method !== 'NONE') {
+        encryption = 'unsupported-drm'; // SAMPLE-AES etc.
+      }
     } else if (!line.startsWith('#')) {
       const url = resolveUrl(baseUrl, line);
       const seg: SegmentRef = { url };
@@ -187,6 +190,7 @@ export function parseMedia(text: string, baseUrl: string): MediaPlaylist {
         rangeEnd.set(url, offset + pendingRange.length);
         pendingRange = undefined;
       }
+      if (key) seg.key = key;
       segments.push(seg);
     }
   }
@@ -197,8 +201,7 @@ export function parseMedia(text: string, baseUrl: string): MediaPlaylist {
     initSegment,
     durationSec,
     endlist,
-    key,
-    encryption: classifyEncryption(key?.method),
+    encryption,
     mediaSequence,
   };
 }

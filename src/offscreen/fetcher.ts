@@ -1,77 +1,70 @@
-import type { CapturedHeaders } from '../shared/types';
 import type { SegmentRef } from '../shared/m3u8';
+import { authHeaders } from '../shared/request';
+import type { CapturedHeaders } from '../shared/types';
 
-const MAX_CONCURRENCY = 6;
 const MAX_RETRIES = 3;
-
-function toHeaders(h: CapturedHeaders, byteRange?: { offset: number; length: number }): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (h.referer) out['Referer'] = h.referer;
-  if (h.authorization) out['Authorization'] = h.authorization;
-  // CMAF single-file segments: request just this sub-range of the .m4s.
-  if (byteRange) out['Range'] = `bytes=${byteRange.offset}-${byteRange.offset + byteRange.length - 1}`;
-  return out;
-}
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/**
+ * GET a segment / key / manifest with retries (3 attempts, 250 ms × 2ⁿ
+ * backoff). Cookies ride on credentials:'include'; the page's Referer is forced
+ * by the job's declarativeNetRequest rule, owned by the service worker.
+ */
 export async function fetchBytes(
-  url: string,
+  { url, byteRange }: SegmentRef,
   headers: CapturedHeaders,
   signal: AbortSignal,
-  byteRange?: { offset: number; length: number },
 ): Promise<Uint8Array> {
+  const requestHeaders = authHeaders(headers);
+  // CMAF single-file segments: request just this sub-range of the .m4s.
+  if (byteRange) {
+    requestHeaders['Range'] = `bytes=${byteRange.offset}-${byteRange.offset + byteRange.length - 1}`;
+  }
   let lastErr: unknown;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-    if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+    signal.throwIfAborted();
     try {
-      const res = await fetch(url, {
-        headers: toHeaders(headers, byteRange),
-        credentials: 'include',
-        signal,
-      });
-      // A Range request should yield 206; some servers answer 200 with the full
-      // body (then we'd have the bytes anyway). Both are acceptable.
+      const res = await fetch(url, { headers: requestHeaders, credentials: 'include', signal });
       if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-      const buf = await res.arrayBuffer();
-      return new Uint8Array(buf);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      // A Range request should yield 206. A server that ignores Range answers
+      // 200 with the whole file: cut our part out of it.
+      return byteRange && res.status === 200
+        ? bytes.subarray(byteRange.offset, byteRange.offset + byteRange.length)
+        : bytes;
     } catch (e) {
       if (signal.aborted) throw e;
       lastErr = e;
-      await sleep(250 * 2 ** attempt); // 250, 500, 1000ms
+      await sleep(250 * 2 ** attempt);
     }
   }
   throw new Error(`Failed after ${MAX_RETRIES} attempts: ${String(lastErr)}`);
 }
 
 /**
- * Fetch many URLs with bounded concurrency, preserving order. Calls `onDone`
- * each time any segment completes so the caller can report progress.
+ * `items.map(fn)` with at most `limit` calls in flight; results keep the input
+ * order. Rejects with the first error, and starts no new call after it.
  */
-export async function fetchAll(
-  segs: SegmentRef[],
-  headers: CapturedHeaders,
-  signal: AbortSignal,
-  onDone: (completed: number, total: number) => void,
-): Promise<Uint8Array[]> {
-  const results: Uint8Array[] = new Array(segs.length);
-  let completed = 0;
+export async function mapPool<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
   let next = 0;
-
-  async function worker(): Promise<void> {
-    while (true) {
+  let failed = false;
+  const worker = async (): Promise<void> => {
+    while (!failed && next < items.length) {
       const i = next++;
-      if (i >= segs.length) return;
-      results[i] = await fetchBytes(segs[i].url, headers, signal, segs[i].byteRange);
-      completed++;
-      onDone(completed, segs.length);
+      try {
+        results[i] = await fn(items[i], i);
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
     }
-  }
-
-  const workers = Array.from(
-    { length: Math.min(MAX_CONCURRENCY, segs.length) },
-    () => worker(),
-  );
-  await Promise.all(workers);
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   return results;
 }

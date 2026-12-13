@@ -1,8 +1,16 @@
-import { onMessage, type Message } from '../shared/messages';
-import { registerDetection, updateBadge } from './detect';
-import { clearTab, getDetections, removeDetection, updateDetection } from './store';
+import { hashId } from '../shared/hash';
+import { onMessage, send, type Reply } from '../shared/messages';
+import { addRefererRule, hostFilter, removeRefererRule } from '../shared/request';
+import { tabIdOfDetectionsKey } from '../shared/storage';
+import { isTerminal, type Detection, type DownloadJob } from '../shared/types';
+import { registerDetection } from './detect';
+import { clearTab, patchDetection, removeDetection } from './store';
 
-// --- Detection ---
+// The service worker. Chrome kills it after ~30 s idle — even mid-download,
+// since a long remux sends no messages — so it keeps NO job state in memory:
+// everything here is either derived from the event at hand or lives in
+// chrome.storage / the offscreen document.
+
 registerDetection();
 
 // --- Side panel: open on toolbar click ---
@@ -12,197 +20,100 @@ chrome.runtime.onInstalled.addListener(() => {
     .catch((e) => console.warn('sidePanel behavior:', e));
 });
 
-// --- Tab cleanup: drop detections + badge on close / navigation ---
+// --- Tabs: detections belong to the page that produced them ---
 chrome.tabs.onRemoved.addListener((tabId) => void clearTab(tabId));
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  // New top-level navigation → previous detections no longer apply.
-  if (changeInfo.url) {
-    void clearTab(tabId);
-    void chrome.action.setBadgeText({ tabId, text: '' });
+  if (changeInfo.url) void clearTab(tabId); // new top-level navigation
+});
+
+// --- Badge: number of downloadable detections, straight from the store ---
+void chrome.action.setBadgeBackgroundColor({ color: '#2563eb' });
+chrome.storage.session.onChanged.addListener((changes) => {
+  for (const [key, change] of Object.entries(changes)) {
+    const tabId = tabIdOfDetectionsKey(key);
+    if (tabId === undefined) continue;
+    const list = (change.newValue as Detection[] | undefined) ?? [];
+    const n = list.filter((d) => d.supported).length;
+    chrome.action.setBadgeText({ tabId, text: n ? String(n) : '' }).catch(() => void 0); // tab already closed
   }
 });
 
-// --- Offscreen document lifecycle ---
+// --- Download jobs ---
 const OFFSCREEN_PATH = 'src/offscreen/offscreen.html';
 let creating: Promise<void> | null = null;
 
-// createDocument() resolves when the doc exists, not when its module has
-// evaluated and registered its onMessage listener. Wait for an explicit
-// OFFSCREEN_READY before sending the job, or the START can be dropped.
-let offscreenReady = false;
-let resolveReady: (() => void) | null = null;
-
-function waitForOffscreenReady(timeoutMs = 3000): Promise<void> {
-  if (offscreenReady) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    resolveReady = resolve;
-    setTimeout(() => {
-      // Fail open: if READY never arrives, proceed rather than hang.
-      resolveReady = null;
-      resolve();
-    }, timeoutMs);
-  });
-}
-
 async function ensureOffscreen(): Promise<void> {
-  if (await chrome.offscreen.hasDocument()) {
-    offscreenReady = true; // already loaded in a prior SW lifetime
-    return;
-  }
-  offscreenReady = false;
-  if (!creating) {
-    creating = chrome.offscreen
-      .createDocument({
-        url: OFFSCREEN_PATH,
-        reasons: [chrome.offscreen.Reason.WORKERS, chrome.offscreen.Reason.BLOBS],
-        justification: 'Fetch HLS segments and remux to MP4 with ffmpeg.wasm.',
-      })
-      .finally(() => {
-        creating = null;
-      });
-  }
+  if (await chrome.offscreen.hasDocument()) return;
+  creating ??= chrome.offscreen
+    .createDocument({
+      url: OFFSCREEN_PATH,
+      reasons: [chrome.offscreen.Reason.WORKERS, chrome.offscreen.Reason.BLOBS],
+      justification: 'Fetch HLS/DASH segments and remux them to MP4 with ffmpeg.wasm.',
+    })
+    .finally(() => {
+      creating = null;
+    });
   await creating;
-  await waitForOffscreenReady();
 }
 
-// --- Referer rewrite for the offscreen download path ---
-// Offscreen documents can't use declarativeNetRequest, and fetch() can't set the
-// forbidden Referer header. Hotlink-protected CDNs (e.g. phncdn) 403 the
-// Referer-less segment/playlist fetches, so the SW installs a session rule for
-// the job's lifetime that rewrites Referer for requests to the manifest host.
-// Id range kept distinct from detect.ts (200000) and the side panel (100000).
-let dlRuleSeq = 300000;
-const jobRefererRule = new Map<string, number>();
+// The Referer rule for a job gets its id from the job id, so it can be removed
+// when the job ends without having remembered anything in between.
+const jobRuleId = (jobId: string): number => 1 + parseInt(hashId(jobId).slice(0, 7), 16);
 
-async function installJobReferer(
-  jobId: string,
-  manifestUrl: string,
-  referer: string | undefined,
-): Promise<void> {
-  if (!referer) return;
-  let host: string;
-  try {
-    host = new URL(manifestUrl).hostname;
-  } catch {
-    return;
+async function startJob(job: DownloadJob): Promise<void> {
+  // The offscreen document can't use declarativeNetRequest, so the Referer
+  // rewrite its fetches need (shared/request.ts) is installed here, for the
+  // manifest's host, until the job's terminal JOB_PROGRESS.
+  const manifestUrl =
+    job.source.type === 'hls' ? job.source.mediaPlaylistUrl : job.source.mpdUrl;
+  const { referer } = job.headers;
+  if (referer) {
+    await addRefererRule(hostFilter(manifestUrl), referer, jobRuleId(job.jobId));
   }
-  const ruleId = ++dlRuleSeq;
-  jobRefererRule.set(jobId, ruleId);
-  await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds: [ruleId],
-    addRules: [
-      {
-        id: ruleId,
-        priority: 1,
-        action: {
-          type: 'modifyHeaders',
-          requestHeaders: [{ header: 'referer', operation: 'set', value: referer }],
-        },
-        // Offscreen fetches are xmlhttprequest; media/other cover element loads.
-        condition: { urlFilter: `||${host}`, resourceTypes: ['xmlhttprequest', 'media', 'other'] },
-      } as chrome.declarativeNetRequest.Rule,
-    ],
-  });
-}
 
-async function removeJobReferer(jobId: string): Promise<void> {
-  const ruleId = jobRefererRule.get(jobId);
-  if (ruleId == null) return;
-  jobRefererRule.delete(jobId);
-  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => void 0);
-}
-
-// Track active jobs so we can tear down the offscreen doc when idle.
-const activeJobs = new Set<string>();
-
-async function maybeCloseOffscreen(): Promise<void> {
-  if (activeJobs.size > 0) return;
-  if (await chrome.offscreen.hasDocument()) {
-    await chrome.offscreen.closeDocument().catch(() => void 0);
-    offscreenReady = false;
+  // The offscreen document closes itself once its queue drains, and after
+  // createDocument() resolves its listener still isn't up for a moment. Both
+  // look the same from here — no ack — so: (re)create and resend until acked.
+  for (let attempt = 0; attempt < 100; attempt++) {
+    await ensureOffscreen().catch(() => void 0); // e.g. the old document is still closing
+    const ack = await send({ type: 'OFFSCREEN_START', job });
+    if (ack?.ok) return;
+    await new Promise((r) => setTimeout(r, 100));
   }
+  await removeRefererRule(jobRuleId(job.jobId));
+  throw new Error('Could not start the download (offscreen document did not respond)');
 }
 
 // --- Message routing ---
-onMessage(async (msg: Message, _sender) => {
+// Return undefined for messages another context owns (see onMessage).
+const ok = (): Reply => ({ ok: true });
+
+onMessage((msg) => {
   switch (msg.type) {
-    case 'GET_DETECTIONS':
-      return getDetections(msg.tabId);
-
     case 'CLEAR_DETECTIONS':
-      await clearTab(msg.tabId);
-      await updateBadge(msg.tabId);
-      return { ok: true };
-
-    case 'SET_THUMBNAIL': {
-      // Find which tab owns this detection id, then patch it.
-      const tabs = await chrome.tabs.query({});
-      for (const t of tabs) {
-        if (t.id == null) continue;
-        const list = await getDetections(t.id);
-        if (list.some((d) => d.id === msg.id)) {
-          await updateDetection(t.id, msg.id, { thumbnailDataUrl: msg.dataUrl });
-          break;
-        }
-      }
-      return { ok: true };
-    }
+      return clearTab(msg.tabId).then(ok);
 
     case 'RENAME_DETECTION':
-      await updateDetection(msg.tabId, msg.id, { customName: msg.name });
-      return { ok: true };
+      return patchDetection(msg.tabId, msg.id, { customName: msg.name }).then(ok);
 
     case 'DISMISS_DETECTION':
-      await removeDetection(msg.tabId, msg.id);
-      await updateBadge(msg.tabId);
-      return { ok: true };
+      return removeDetection(msg.tabId, msg.id).then(ok);
 
-    case 'START_DOWNLOAD': {
-      activeJobs.add(msg.job.jobId);
-      // Force the page Referer for every fetch this job makes (see installJobReferer).
-      const manifestUrl =
-        msg.job.source.type === 'hls' ? msg.job.source.mediaPlaylistUrl : msg.job.source.mpdUrl;
-      await installJobReferer(msg.job.jobId, manifestUrl, msg.job.headers.referer);
-      await ensureOffscreen();
-      // Forward to offscreen (it listens on the same runtime channel).
-      chrome.runtime.sendMessage({ type: 'OFFSCREEN_START', job: msg.job }).catch(() => void 0);
-      return { ok: true };
-    }
-
-    case 'OFFSCREEN_READY':
-      offscreenReady = true;
-      resolveReady?.();
-      resolveReady = null;
-      return { ok: true };
-
-    case 'CANCEL_DOWNLOAD':
-      chrome.runtime
-        .sendMessage({ type: 'OFFSCREEN_CANCEL', jobId: msg.jobId })
-        .catch(() => void 0);
-      return { ok: true };
+    case 'START_DOWNLOAD':
+      return startJob(msg.job).then(ok);
 
     case 'OFFSCREEN_SAVE':
-      // Offscreen can't call chrome.downloads; it hands us a same-origin blob:
-      // URL to enqueue. Await so the blob is read before the offscreen doc is
-      // torn down (which would revoke it).
-      try {
-        await chrome.downloads.download({ url: msg.url, filename: msg.filename, saveAs: false });
-        return { ok: true };
-      } catch (e) {
-        return { ok: false, error: String(e) };
-      }
+      // Offscreen documents have no chrome.downloads; it hands us a same-origin
+      // blob: URL. Replying only once the download has started keeps the
+      // document (and so the blob) alive until Chrome holds its own reference.
+      return chrome.downloads
+        .download({ url: msg.url, filename: msg.filename, saveAs: false })
+        .then(ok);
 
-    case 'JOB_PROGRESS': {
-      // Offscreen broadcasts progress; the side panel receives it directly.
-      // SW only watches terminal phases to tear down the offscreen document.
-      const { phase, jobId } = msg.progress;
-      if (phase === 'done' || phase === 'error' || phase === 'cancelled') {
-        activeJobs.delete(jobId);
-        await removeJobReferer(jobId);
-        await maybeCloseOffscreen();
-      }
-      return { ok: true };
-    }
+    case 'JOB_PROGRESS':
+      // The side panel shows progress; here only the end of a job matters.
+      if (!isTerminal(msg.progress.phase)) return undefined;
+      return removeRefererRule(jobRuleId(msg.progress.jobId)).then(ok);
 
     default:
       return undefined;

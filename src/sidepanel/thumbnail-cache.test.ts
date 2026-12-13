@@ -8,13 +8,22 @@ function installChromeMock() {
       set: async (obj: Record<string, unknown>) => { Object.assign(data, obj); },
       remove: async (keys: string[]) => { for (const k of keys) delete data[k]; },
     } },
-    runtime: { sendMessage: async () => undefined },
   };
   return data;
 }
 
 describe('thumbnail cache eviction', () => {
-  beforeEach(() => installChromeMock());
+  let data: Record<string, unknown>;
+  beforeEach(() => {
+    data = installChromeMock();
+  });
+
+  it('indexes every id when rows finish at the same time', async () => {
+    const { setCachedThumb } = await import('./thumbnail-cache');
+    const ids = Array.from({ length: 10 }, (_n, i) => `c${i}`);
+    await Promise.all(ids.map((id) => setCachedThumb(id, 'd')));
+    expect([...(data['thumb:__index'] as string[])].sort()).toEqual(ids);
+  });
 
   it('caps stored thumbnails at MAX_THUMBNAILS and evicts oldest', async () => {
     const { setCachedThumb, getCachedThumb, MAX_THUMBNAILS } = await import('./thumbnail-cache');

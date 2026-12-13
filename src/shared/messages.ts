@@ -1,43 +1,67 @@
 import type { DownloadJob, JobProgress, StreamId } from './types';
 
-// Typed message channel. All runtime messages use a discriminated `type`.
+// The typed runtime-message channel. Every message is a member of `Message`;
+// send with `send()` and receive with `onMessage()` so both ends are checked.
+//
+// `runtime.sendMessage` broadcasts to every extension context except the
+// sender, so a message needs no relaying: whoever cares listens for it.
+//
+// Detections are NOT pushed over this channel. The service worker writes them
+// to chrome.storage.session and readers watch that key (shared/storage.ts).
 export type Message =
-  // sidepanel -> background
-  | { type: 'GET_DETECTIONS'; tabId: number }
+  // side panel -> service worker
   | { type: 'CLEAR_DETECTIONS'; tabId: number }
-  | { type: 'START_DOWNLOAD'; job: DownloadJob }
-  | { type: 'CANCEL_DOWNLOAD'; jobId: string }
-  | { type: 'SET_THUMBNAIL'; id: StreamId; dataUrl: string }
   | { type: 'RENAME_DETECTION'; tabId: number; id: StreamId; name: string }
   | { type: 'DISMISS_DETECTION'; tabId: number; id: StreamId }
-  // background -> offscreen
+  | { type: 'START_DOWNLOAD'; job: DownloadJob }
+  // side panel -> offscreen
+  | { type: 'CANCEL_DOWNLOAD'; jobId: string }
+  // service worker -> offscreen (acked with { ok: true } once the job is queued)
   | { type: 'OFFSCREEN_START'; job: DownloadJob }
-  | { type: 'OFFSCREEN_CANCEL'; jobId: string }
-  // offscreen -> background (offscreen has no chrome.downloads API)
-  | { type: 'OFFSCREEN_SAVE'; jobId: string; url: string; filename: string }
-  | { type: 'OFFSCREEN_READY' }
-  // offscreen -> background -> sidepanel
-  | { type: 'JOB_PROGRESS'; progress: JobProgress }
-  // background -> sidepanel (push on detection change)
-  | { type: 'DETECTIONS_CHANGED'; tabId: number };
+  // offscreen -> service worker (offscreen documents have no chrome.downloads)
+  | { type: 'OFFSCREEN_SAVE'; url: string; filename: string }
+  // offscreen -> side panel (shows it) + service worker (cleans up on terminal
+  // phases). The side panel sends the terminal one itself for a job whose
+  // offscreen document died.
+  | { type: 'JOB_PROGRESS'; progress: JobProgress };
 
-export function send<T = unknown>(msg: Message): Promise<T> {
-  return chrome.runtime.sendMessage(msg) as Promise<T>;
+/** What a handler answers with. */
+export interface Reply {
+  ok: boolean;
+  error?: string;
 }
 
+/** Send a message. Resolves with the reply, or undefined if nobody answered
+ *  (no listener, or the receiving context went away). Never rejects. */
+export function send(msg: Message): Promise<Reply | undefined> {
+  return chrome.runtime.sendMessage(msg).catch(() => undefined) as Promise<Reply | undefined>;
+}
+
+/**
+ * Listen for messages. Return a `Reply` (or a Promise of one) to answer;
+ * return undefined to stay silent — do that for every message this context
+ * doesn't own, or it would answer in place of the context that does. A thrown
+ * error / rejected Promise is answered as `{ ok: false, error }`.
+ * Returns the unsubscribe function.
+ */
 export function onMessage(
-  handler: (
+  handler: (msg: Message) => Reply | Promise<Reply> | undefined,
+): () => void {
+  const listener = (
     msg: Message,
-    sender: chrome.runtime.MessageSender,
-    sendResponse: (response?: unknown) => void,
-  ) => boolean | void | Promise<unknown>,
-): void {
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    const result = handler(msg as Message, sender, sendResponse);
-    if (result instanceof Promise) {
-      result.then((r) => sendResponse(r)).catch((e) => sendResponse({ error: String(e) }));
-      return true; // keep channel open for async
+    _sender: chrome.runtime.MessageSender,
+    sendResponse: (reply: Reply) => void,
+  ): boolean => {
+    let result: Reply | Promise<Reply> | undefined;
+    try {
+      result = handler(msg);
+    } catch (e) {
+      result = Promise.reject(e);
     }
-    return result;
-  });
+    if (result === undefined) return false;
+    Promise.resolve(result).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e) }));
+    return true; // keep the channel open for the async reply
+  };
+  chrome.runtime.onMessage.addListener(listener);
+  return () => chrome.runtime.onMessage.removeListener(listener);
 }

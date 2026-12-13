@@ -39,8 +39,11 @@ Phase 1 (HLS) is implemented. Phase 2 adds two source types:
   separates a standalone file from HLS/DASH segments (fetched as
   `xmlhttprequest` via MSE), avoiding segment noise.
 - Skip segment-like extensions (`.ts`, `.m4s`).
-- **Download** directly with `chrome.downloads.download({ url })` — rides browser
-  cookies, **no ffmpeg, no offscreen**. Size from `Content-Length`.
+- **Download** in the side panel, **no ffmpeg, no offscreen**: the panel fetches
+  the file itself (cookies + the page's `Referer`, see §2.3) into a Blob and
+  saves that. Handing the URL straight to `chrome.downloads` would drop the
+  `Referer`, and hotlink-protected CDNs would save their 403 page as the video.
+  Size from `Content-Length`.
 - A direct-file `Detection` has `kind: 'file'`, a single variant, `encryption:
   'none'`, `supported: true`.
 
@@ -82,7 +85,8 @@ Phase 1 (HLS) is implemented. Phase 2 adds two source types:
 ### Out of phase 2 (still deferred)
 - Stream-to-disk (File System Access) for the memory ceiling.
 - Native companion app.
-- DASH `SegmentBase`/`SegmentList`, live DASH, multi-period MPDs.
+- DASH `SegmentBase`/`SegmentList`, live DASH, multi-period MPDs (each is
+  detected and flagged unsupported, never partially downloaded).
 
 ---
 
@@ -125,13 +129,18 @@ Three execution contexts (MV3), each with a single responsibility:
   and any `Authorization`). Store alongside the detection.
 - **State**: detections keyed by `tabId` in `chrome.storage.session` (survives SW
   restart; cleared on tab close / navigation). Each detection has a stable id
-  (hash of manifest URL).
-- **Badge**: per-tab count of supported detections.
-- **Dispatch**: on download request from side panel, create the offscreen
-  document (if absent) and post a **job spec** (small control message, well under
-  the Native-Messaging-irrelevant here but kept lean). Close offscreen when no
-  jobs remain.
-- **No heavy work in SW** — it only detects, stores, routes.
+  (hash of manifest URL). The SW is the **only writer**, and every write is one
+  serialized read-modify-write. Readers (side panel, badge) watch
+  `storage.onChanged`; there is no "detections changed" message.
+- **Badge**: per-tab count of supported detections, derived from that same
+  storage change.
+- **Dispatch**: on download request from side panel, install the job's `Referer`
+  rule, create the offscreen document (if absent) and send it the **job spec**,
+  resending until the document acknowledges it.
+- **No heavy work and no in-memory state in the SW** — Chrome stops it after
+  ~30 s idle even while a download runs. It only detects, stores, routes; the
+  offscreen document owns the job queue and closes itself when the queue is
+  empty.
 
 ### 2.2 Offscreen Document (`src/offscreen/`)
 Created via `chrome.offscreen.createDocument` with reason `WORKERS` (+ `BLOBS`).
@@ -150,7 +159,10 @@ Pipeline per job:
    fetcher issues `Range` requests for ranged segments.
 4. **Guard**: no `#EXT-X-ENDLIST` → abort as "live, unsupported".
    `METHOD=SAMPLE-AES` or unknown → abort "DRM, unsupported".
-5. **Fetch AES key** (if `METHOD=AES-128`) from key URI (with headers).
+5. **Fetch AES keys** (if `METHOD=AES-128`) from the key URIs (with headers).
+   Keys can rotate mid-playlist: each segment is decrypted with the
+   `#EXT-X-KEY` in effect for it, and each distinct key is fetched once. An
+   `#EXT-X-MAP` declared after a key is encrypted with that key too.
 6. **Fetch all segments** with bounded concurrency + retry (see §5).
 7. **Write into ffmpeg.wasm FS**: init segment, all segments, a rewritten local
    playlist (or feed concatenated input), key file if encrypted.
@@ -158,14 +170,16 @@ Pipeline per job:
    (no re-encode). For AES-128, the key is provided via local key info so ffmpeg
    decrypts during remux.
 9. **Save**: `URL.createObjectURL(blob)` → `chrome.downloads.download({ url, filename })`.
-10. **Progress**: post `{ jobId, phase, fetched, total, percent }` to SW → side panel.
+10. **Progress**: broadcast `{ jobId, phase, fetched, total, percent }`; the side
+    panel shows it, the SW only reacts to a terminal phase (rule cleanup).
 11. **Cleanup**: free ffmpeg FS, revoke object URL.
 
 ffmpeg core: **single-threaded** (`@ffmpeg/core`, no `SharedArrayBuffer`) → avoids
 cross-origin-isolation (COOP/COEP) setup. CPU is light because we only remux.
 
 ### 2.3 Side Panel (`src/sidepanel/`, React + TS)
-- Subscribes to detections for the active tab (`chrome.storage` + live messages).
+- Mirrors the active tab's detection list from `chrome.storage.session`
+  (initial read + `storage.onChanged`).
 - Renders a row per detection:
   - **Thumbnail** (lazy, on render, cached in `chrome.storage.local` by manifest id).
   - **Hover preview**: instantiate hls.js mini-player on `mouseenter`, destroy on
@@ -192,7 +206,7 @@ cross-origin-isolation (COOP/COEP) setup. CPU is light because we only remux.
   export JPEG dataURL, cache.
 - **Direct files**: a cross-origin `<video crossorigin>` would 403 on hotlink CDNs
   (no Referer) or taint the canvas (no CORS headers). So the thumbnail fetches the
-  bytes via `fetchWithReferer` (host_permissions bypass CORS, DNR sets Referer) and
+  first 16 MiB via `fetchBlob` (host_permissions bypass CORS, DNR sets Referer) and
   plays from a same-origin `blob:` URL. The hover preview instead installs a
   lifetime-scoped Referer DNR rule and streams directly (playback needs no CORS, so
   no full download).
@@ -241,7 +255,6 @@ interface Detection {
   supported: boolean;         // false if live or unsupported-drm
   unsupportedReason?: string;
   headers: CapturedHeaders;
-  thumbnailDataUrl?: string;  // cached
   detectedAt: number;
 }
 ```
@@ -291,12 +304,26 @@ interface DownloadJob {
 - **Retry**: 3 attempts per segment, exponential backoff (250ms × 2ⁿ), then fail job.
 - **Progress**: report `fetched/total` segments during fetch phase, then a
   remux phase (indeterminate or ffmpeg progress callback).
-- **Memory ceiling (accepted limit)**: whole stream buffered in ffmpeg.wasm FS.
-  Large/long streams may OOM the offscreen doc. MVP accepts this (matches VDH v10).
-  Surface a friendly error on failure rather than silent hang. Phase-2: streaming
-  to disk via File System Access / chunked remux.
-- **Cancellation**: side panel can cancel a job → offscreen aborts fetches +
-  terminates ffmpeg + cleans FS.
+- **Memory ceiling**: fetched segments are held as byte arrays and joined into
+  one `Blob` when the track is complete; the Blob is handed to ffmpeg.wasm on a
+  read-only WORKERFS mount, never as one buffer: `Worker.postMessage` rejects
+  any ArrayBuffer over `0x7fe00000` bytes (~2 GiB, measured in Chrome 159).
+  Outputs from ≥ 1.5 GiB of input are written as a fragmented MP4 in ~30 s
+  pieces (segment muxer, `individual_header_trailer=0`) and concatenated back
+  into one Blob; smaller ones stay a regular `+faststart` MP4. Peak memory is a
+  bit over twice the stream's size (measured ~5 GiB for 2.2 GB): the segments,
+  plus the output in ffmpeg's in-memory FS. **Tried and rejected:** making a
+  Blob per segment as it arrives (peak ~3.8 GiB) — past ~2 GiB Chrome 159
+  returned unreadable Blobs on most runs. Stream-to-disk via File System Access
+  remains deferred.
+- **Cancellation**: side panel can cancel a job → offscreen aborts fetches and
+  terminates the ffmpeg worker (the only way to stop a running remux); a queued
+  job behind it then runs on a fresh ffmpeg.
+- **Service-worker restarts**: a job must finish correctly with the SW stopped
+  mid-download (covered by the `big` E2E case).
+- **Offscreen document death** (e.g. out of memory): nothing can report the
+  job's end, so the side panel checks that the document still exists once its
+  jobs have been silent for 2 s, and fails them if not.
 
 ---
 

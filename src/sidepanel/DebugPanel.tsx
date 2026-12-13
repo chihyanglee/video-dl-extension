@@ -1,6 +1,7 @@
 import { useState } from 'react';
+import { refererFor } from '../shared/request';
 import type { Detection, Variant } from '../shared/types';
-import { probe, fetchText, type ProbeResult } from './referer';
+import { probe, type ProbeResult } from './fetch';
 
 function variantLine(v: Variant): string {
   const label = v.height ? `${v.height}p` : v.resolution || (v.bandwidth ? `${Math.round(v.bandwidth / 1000)}kbps` : 'default');
@@ -13,7 +14,7 @@ export function DebugPanel({ detection }: { detection: Detection }) {
   const [manifest, setManifest] = useState<ProbeResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
-  const referer = detection.headers.referer ?? detection.pageUrl;
+  const referer = refererFor(detection);
 
   const copy = (text: string, what: string) => {
     void navigator.clipboard.writeText(text);
@@ -105,7 +106,7 @@ export function DebugPanel({ detection }: { detection: Detection }) {
         </button>
         <button
           disabled={busy}
-          onClick={() => run(async () => setManifest(await fetchText(detection.manifestUrl, referer)))}
+          onClick={() => run(async () => setManifest(await probe(detection.manifestUrl, referer, 4000)))}
         >
           View manifest
         </button>

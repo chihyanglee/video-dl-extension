@@ -2,6 +2,7 @@ export type StreamId = string; // hash(manifestUrl)
 
 export type Encryption = 'none' | 'aes-128' | 'unsupported-drm';
 
+/** Request headers the page sent for the media, replayed when we re-fetch it. */
 export interface CapturedHeaders {
   referer?: string;
   origin?: string;
@@ -36,7 +37,6 @@ export interface Detection {
   supported: boolean;
   unsupportedReason?: string;
   headers: CapturedHeaders;
-  thumbnailDataUrl?: string;
   customName?: string; // user-edited base filename (no extension)
   detectedAt: number;
   // Demuxed audio for the whole group when synthesized from loose sub-playlists
@@ -45,7 +45,7 @@ export interface Detection {
 }
 
 // What to download, per source type. Files are handled outside the offscreen
-// pipeline (direct chrome.downloads), so only HLS + DASH appear here.
+// pipeline (fetched by the side panel), so only HLS + DASH appear here.
 export type JobSource =
   | { type: 'hls'; mediaPlaylistUrl: string; audioPlaylistUrl?: string }
   | { type: 'dash'; mpdUrl: string; videoRepId: string };
@@ -59,7 +59,8 @@ export interface DownloadJob {
 }
 
 export type JobPhase =
-  | 'preparing' // ffmpeg loading
+  | 'preparing' // sent to the service worker, not yet accepted by the offscreen document
+  | 'queued' // accepted by the offscreen document, waiting for its turn (side panel only)
   | 'manifest'
   | 'key'
   | 'segments'
@@ -68,6 +69,11 @@ export type JobPhase =
   | 'done'
   | 'error'
   | 'cancelled';
+
+/** True once a job will report nothing further. */
+export function isTerminal(phase: JobPhase): boolean {
+  return phase === 'done' || phase === 'error' || phase === 'cancelled';
+}
 
 export interface JobProgress {
   jobId: string;
