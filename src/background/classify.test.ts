@@ -121,6 +121,23 @@ describe('HLS', () => {
     expect(await rows()).toMatchObject([{ kind: 'master', manifestUrl: MASTER }]);
   });
 
+  it("gives the master the name the user gave one of its variant rows", async () => {
+    serveMaster();
+    const OTHER = 'https://cdn.example/other/index.m3u8';
+    responses.set(OTHER, media());
+    await classifyHls(candidate(OTHER)); // another video, renamed too
+    await classifyHls(candidate(LOW));
+    await classifyHls(candidate(HIGH));
+    const [other, , high] = await rows();
+    await patchDetection(1, other.id, { customName: 'other' });
+    await patchDetection(1, high.id, { customName: 'mine' });
+    await classifyHls(candidate(MASTER));
+    expect(await rows()).toMatchObject([
+      { manifestUrl: OTHER, customName: 'other' },
+      { manifestUrl: MASTER, customName: 'mine' },
+    ]);
+  });
+
   it('lists a media playlist on its own', async () => {
     responses.set(LOW, media());
     await classifyHls(candidate(LOW));

@@ -105,13 +105,15 @@ export async function classifyHls(c: Candidate): Promise<void> {
   if (isMaster(text)) {
     const master = await masterDetection(c, id, text);
     if (!master) return;
-    await mutateDetections(c.tabId, (list) =>
-      list.some((d) => d.id === id)
-        ? null
-        : // Its variant/audio playlists may have been seen first and listed as
-          // rows of their own; one video = one row, so fold them into the master.
-          [...list.filter((d) => !(d.kind === 'media' && belongsToMaster(master, d.manifestUrl))), master],
-    );
+    await mutateDetections(c.tabId, (list) => {
+      if (list.some((d) => d.id === id)) return null;
+      // Its variant/audio playlists may have been seen first and listed as
+      // rows of their own; one video = one row, so fold them into the master.
+      const folded = (d: Detection) => d.kind === 'media' && belongsToMaster(master, d.manifestUrl);
+      // A name the user gave one of them was a name for this video (the first, if several).
+      const customName = list.find((d) => folded(d) && d.customName)?.customName;
+      return [...list.filter((d) => !folded(d)), { ...master, customName }];
+    });
     return;
   }
 
