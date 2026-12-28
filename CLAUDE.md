@@ -30,7 +30,8 @@ Needs Node ≥ 22.12 (vitest 5). Load `dist/` as an unpacked extension at
 
 - **Unit tests (vitest)** cover the pure modules: the parsers (`shared/m3u8.ts`,
   `shared/mpd.ts`), AES (`offscreen/decrypt.ts`), `offscreen/fetcher.ts`,
-  `background/store.ts`, `sidepanel/fetch.ts`, and the thumbnail cache. Add a
+  `background/store.ts`, `background/jobs.ts`, `shared/jobState.ts`,
+  `sidepanel/fetch.ts`, `sidepanel/format.ts`, and the thumbnail cache. Add a
   `*.test.ts` beside the module. Prefer a unit test for any change to parsing
   or crypto.
 - **End-to-end (`e2e/run.mjs`)** loads `dist/` into headless Chrome, serves
@@ -42,7 +43,10 @@ Needs Node ≥ 22.12 (vitest 5). Load `dist/` as an unpacked extension at
   Referer), `paused` (pause survives a service-worker restart), `broken` (a
   segment 404s mid-job, with a job queued behind), `cancel-early` (cancel before
   the offscreen document exists), `crash` (the offscreen document dies mid-job),
-  `panel-close` (the panel goes away mid-thumbnail). Cases check that the
+  `panel-close` (the panel goes away mid-thumbnail), `reopen` (the panel is
+  reopened mid-job, on another page: the job is listed, cancellable, and ends
+  right with the panel closed), `clear-undo` ("clear list" hides rows until
+  its undo window closes). Cases check that the
   offscreen document closed and that no Referer rule or job file is left
   behind. It needs
   Chrome and `ffmpeg` + `ffprobe` on PATH.
@@ -67,6 +71,8 @@ mid-download, so it holds **no state in memory** and does no heavy work.
   `supported`, de-duplicate. One `classify*` function per kind.
 - `store.ts` — the per-tab `Detection[]` in `chrome.storage.session`. The only
   writer; every write is one atomic `mutateDetections`.
+- `jobs.ts` — HLS/DASH job records (`JobRecord`) in `chrome.storage.session`.
+  The only writer; every write is one atomic `mutateJob`.
 - `index.ts` — badge, tab cleanup, message routing, starting jobs, saving files.
 
 **`src/offscreen/` — offscreen document.** Runs HLS/DASH download jobs (it
@@ -81,16 +87,23 @@ closes itself when its queue is empty.
 
 **`src/sidepanel/` — React UI.**
 - `App.tsx` — layout: header buttons, Downloads section, Detected list.
+  `usePendingClear.ts` — "clear list" with undo: rows are hidden, and dismissed
+  only when the undo window closes.
 - `useDetections.ts` — active tab + its live detection list.
-- `useJobs.ts` — download jobs: start / cancel / clear; runs direct-file
-  downloads itself; fails jobs whose offscreen document died.
-- `StreamRow.tsx` — one row. `HoverPreview.tsx` — hover mini-player.
-  `DebugPanel.tsx` — dev-mode inspector.
+- `useJobs.ts` — download jobs: the stored records overlaid with the panel's
+  own entries; start / cancel / clear; runs direct-file downloads itself; fails
+  jobs whose offscreen document died.
+- `StreamRow.tsx` — one row; its text comes from `format.ts` (durations,
+  sizes, job status, error messages). `Thumb.tsx` — poster frame + preview
+  (hover, click or keyboard); `HoverPreview.tsx` — the mini-player.
+  `DebugPanel.tsx` — dev-mode inspector. `icons.tsx` — the icon set.
+- `styles.css` — colour tokens (dark + light) and every panel style.
 - `fetch.ts` — `fetchBlob` (the start of a file, for thumbnails) / `probe`.
   `thumbnail.ts` + `thumbnail-cache.ts` — poster frames, cached in
   `storage.local`.
 
-**`src/shared/`** — `types.ts` (`Detection`, `DownloadJob`, `JobProgress`),
+**`src/shared/`** — `types.ts` (`Detection`, `DownloadJob`, `JobProgress`,
+`JobRecord`), `jobState.ts` (the panel's pure decisions about job records),
 `messages.ts` (the `Message` union, `send`, `onMessage`), `storage.ts` (shared
 storage keys), `jobFiles.ts` (a job's files on disk), `request.ts` (Referer
 rules, `authHeaders`), `m3u8.ts`, `mpd.ts`, `file.ts`, `hash.ts`.
@@ -103,12 +116,18 @@ panel (`useDetections`) and the toolbar badge both watch `storage.onChanged` for
 that key. Writing the list *is* the notification; there is nothing to broadcast.
 
 **A download (HLS/DASH):**
-1. Panel `useJobs.start` sends `START_DOWNLOAD` with a `DownloadJob`.
-2. Service worker `startJob` installs the job's Referer rule, creates the
+1. Panel `useJobs.start` sends `START_DOWNLOAD` with a `DownloadJob` and the
+   `Detection` snapshot, and shows its own `preparing` entry until the record
+   appears.
+2. Service worker writes `job:<detectionId>` (`preparing`, later `queued` or
+   `error`), then `startJob` installs the job's Referer rule, creates the
    offscreen document if needed, and resends `OFFSCREEN_START` until it is acked.
 3. Offscreen document queues the job (one at a time) and broadcasts
-   `JOB_PROGRESS`. The panel shows it; the service worker acts only on a
-   terminal phase, removing the Referer rule.
+   `JOB_PROGRESS`. The service worker writes it into the record (the first
+   terminal phase wins; unchanged phase + percent is not written) and, on a
+   terminal phase, removes the Referer rule. The panel shows the record, not
+   the message, so a reopened panel sees running and finished jobs alike.
+   `CLEAR_JOBS` removes finished records.
 4. The tracks and the output are files in `jobs/<jobId>/` on disk (OPFS,
    `shared/jobFiles.ts`). Offscreen sends `SAVE_JOB_OUTPUT` with a blob URL of
    the output; the service worker calls `chrome.downloads` (offscreen documents
@@ -116,16 +135,19 @@ that key. Writing the list *is* the notification; there is nothing to broadcast.
    deletes them on a failed/cancelled job's terminal `JOB_PROGRESS`, and all of
    them at browser startup.
 5. Cancel goes panel → offscreen directly (`CANCEL_DOWNLOAD`). The panel
-   repeats it when the job next shows signs of life, because a cancel sent
-   before the offscreen document exists reaches nobody.
+   repeats it when the job next shows signs of life (a `JOB_PROGRESS` or a
+   record change), because a cancel sent before the offscreen document exists
+   reaches nobody.
 
 Nothing reports the end of a job whose offscreen document died (out of memory),
-so the panel checks for the document after a quiet spell and fails the job
-itself (`useJobs`).
+so the panel checks for the document after a quiet spell and reports the failure
+to the service worker itself (`useJobs`; a `preparing` record gets 20 s first).
 
 **A direct file** never becomes a `DownloadJob`: `useJobs.saveFile` fetches it
 in the panel (with a Referer rule), streams it into a job file on disk, and
-sends `SAVE_JOB_OUTPUT` like the offscreen document does.
+sends `SAVE_JOB_OUTPUT` like the offscreen document does (the reply carries the
+`downloadId` for the `done` progress). Its state is never stored: it dies with
+the panel.
 
 **Messages.** `runtime.sendMessage` broadcasts to every context but the sender,
 so nothing is relayed. An `onMessage` handler must return `undefined` for a
@@ -137,9 +159,9 @@ real owner.
 - **The service worker is stateless.** Derive what you need from the event
   (e.g. `jobRuleId(jobId)`) or keep it in `chrome.storage` / the offscreen
   document. A module-level variable there is lost at the next idle timeout.
-- **`store.ts` is the only writer of detections**, and decisions happen inside
-  the `mutateDetections` callback, never on a list read earlier (stale reads
-  dropped renditions before).
+- **`store.ts` is the only writer of detections, `jobs.ts` of job records**,
+  and decisions happen inside the `mutateDetections` / `mutateJob` callback,
+  never on something read earlier (stale reads dropped renditions before).
 - **Media bytes go to disk, never into memory as a whole.** Downloads can be
   bigger than the memory Chrome gives a page (8.7 GB failed with "RangeError:
   Array buffer allocation failed"). Segments are appended to OPFS files as they
@@ -224,6 +246,25 @@ real owner.
 - Keep the three contexts decoupled; share only through `src/shared/`.
 - Match the existing terse-comment style: explain *why*, not *what*. Comment the
   MV3 gotchas inline where they bite.
+
+### Side panel UI
+
+- **Colours come from the tokens** at the top of `styles.css` (a dark and a
+  light set), never a raw value in a rule or in TSX. A new colour is a new
+  token in both sets, with its contrast checked (text 4.5:1; control edges and
+  focus rings 3:1).
+- **Icons come from `icons.tsx`** (`<Icon name=…>`), not emoji or glyph
+  characters, which render differently per OS. An icon-only button needs an
+  `aria-label`.
+- Buttons are at least 24×24 px; no text under 11px.
+- **`e2e/run.mjs` finds things by these selectors** — keep them when reshaping
+  a row: `.row`; `input.name` (its `title` ends with the manifest URL);
+  `.phase[data-phase]` (the raw `JobPhase`, present only while a job runs);
+  `.saved`; `.err`; `button.dl` (the first one starts the download);
+  `.progress button` (cancel, one click); `.thumb img`; `.link-btn` (only
+  "Clear finished": the harness clicks every one); `header .banner button`
+  (Undo); and the `aria-label`s "Pause detection", "Resume detection" and
+  "Clear detected list".
 
 ## Scope discipline
 

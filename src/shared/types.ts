@@ -82,5 +82,14 @@ export interface JobProgress {
   fetched?: number;
   total?: number;
   percent?: number; // 0..100 overall best-effort
+  received?: number; // bytes written so far (direct files: the only measure when the size is unknown)
+  downloadId?: number; // chrome.downloads id of the saved file, on 'done' ("Show in folder")
   error?: string;
+}
+
+/** An HLS/DASH job as the service worker records it (background/jobs.ts). */
+export interface JobRecord {
+  detection: Detection; // as it was when the download started
+  progress: JobProgress;
+  startedAt: number; // ms; tells a start the service worker never finished
 }

@@ -2,9 +2,11 @@ import { useEffect, useState } from 'react';
 import { send } from '../shared/messages';
 import { PAUSE_KEY } from '../shared/storage';
 import { isTerminal, type Detection } from '../shared/types';
+import { Icon } from './icons';
 import { StreamRow } from './StreamRow';
 import { useActiveTab, useDetections } from './useDetections';
 import { useJobs } from './useJobs';
+import { usePendingClear } from './usePendingClear';
 
 /** The detection-pause flag: kept in storage.local, obeyed by the service worker. */
 function usePaused(): [boolean, (next: boolean) => void] {
@@ -26,6 +28,7 @@ export function App() {
   const { jobs, start, cancel, clear, rename } = useJobs();
   const [paused, setPaused] = usePaused();
   const [dev, setDev] = useState<boolean>(() => localStorage.getItem('dev') === '1');
+  const { isHidden, hiddenCount, clearRows, undo } = usePendingClear(tabId, detections);
 
   const isActive = (d: Detection): boolean => {
     const phase = jobs[d.id]?.progress.phase;
@@ -46,9 +49,11 @@ export function App() {
   const finishedCount = downloads.filter((d) => !isActive(d)).length;
 
   // Detected list: whatever isn't already shown under Downloads.
-  const detected = detections.filter((d) => !inDownloads.has(d.id)).sort(order);
+  const detected = detections.filter((d) => !inDownloads.has(d.id) && !isHidden(d)).sort(order);
   const supported = detected.filter((d) => d.supported);
   const unsupported = detected.filter((d) => !d.supported);
+  // Matches the toolbar badge: includes the rows that moved to Downloads.
+  const found = detections.filter((d) => d.supported && !isHidden(d)).length;
 
   const row = (d: Detection, onDismiss: (det: Detection) => void) => (
     <StreamRow
@@ -70,101 +75,116 @@ export function App() {
   return (
     <div className="app">
       <header>
-        <h1>Video DL</h1>
-        <div className="head-right">
-          <span className="count">{supported.length} found</span>
-          <button
-            className={`refresh${paused ? ' on' : ''}`}
-            title={paused ? 'Detection paused — click to resume' : 'Pause detection'}
-            aria-label={paused ? 'Resume detection' : 'Pause detection'}
-            aria-pressed={paused}
-            onClick={() => setPaused(!paused)}
-          >
-            {paused ? (
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M8 5v14l11-7z" />
-              </svg>
-            ) : (
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <rect x="6" y="5" width="4" height="14" rx="1" />
-                <rect x="14" y="5" width="4" height="14" rx="1" />
-              </svg>
-            )}
-          </button>
-          <button
-            className={`devtoggle${dev ? ' on' : ''}`}
-            title="Toggle debug info"
-            aria-pressed={dev}
-            onClick={() => {
-              const next = !dev;
-              setDev(next);
-              localStorage.setItem('dev', next ? '1' : '0');
-            }}
-          >
-            {'</>'}
-          </button>
-          <button
-            className="refresh"
-            title="Clear the list (page is not reloaded; new videos detect as they play)"
-            aria-label="Clear detected list"
-            disabled={tabId == null}
-            onClick={() => {
-              // Clear only — don't reload the page. Detection is observational,
-              // so videos already loaded won't reappear, but new playback
-              // re-detects normally. The Downloads section is left alone:
-              // downloads aren't tied to the detected list.
-              if (tabId != null) void send({ type: 'CLEAR_DETECTIONS', tabId });
-            }}
-          >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
+        <div className="head-row">
+          <h1>Video DL</h1>
+          <div className="head-right">
+            <span className="count" role="status">
+              <span aria-hidden="true">{found} found</span>
+              <span className="sr-only">
+                {found} {found === 1 ? 'video' : 'videos'} found
+              </span>
+            </span>
+            <button
+              className={`icon-btn${paused ? ' on' : ''}`}
+              title={paused ? 'Detection paused — click to resume' : 'Pause detection'}
+              aria-label={paused ? 'Resume detection' : 'Pause detection'}
+              aria-pressed={paused}
+              onClick={() => setPaused(!paused)}
             >
-              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-              <path d="M21 3v6h-6" />
-            </svg>
-          </button>
+              <Icon name={paused ? 'play' : 'pause'} />
+            </button>
+            {/* The Downloads section is left alone: downloads aren't tied to the detected list. */}
+            <button
+              className="icon-btn"
+              title="Clear the list"
+              aria-label="Clear detected list"
+              disabled={tabId == null || detected.length === 0}
+              onClick={() => clearRows(detected)}
+            >
+              <Icon name="trash" />
+            </button>
+            <button
+              className={`icon-btn${dev ? ' on' : ''}`}
+              title="Debug info"
+              aria-label="Debug info"
+              aria-pressed={dev}
+              onClick={() => {
+                const next = !dev;
+                setDev(next);
+                localStorage.setItem('dev', next ? '1' : '0');
+              }}
+            >
+              <Icon name="code" />
+            </button>
+          </div>
         </div>
+        {/* In the header so Undo stays in reach however far the list is scrolled. */}
+        {hiddenCount > 0 && (
+          <div className="banner" role="status">
+            <span>
+              Cleared {hiddenCount} {hiddenCount === 1 ? 'video' : 'videos'}
+            </span>
+            <button className="text-icon-btn" onClick={undo}>
+              <Icon name="undo" size={14} />
+              Undo
+            </button>
+          </div>
+        )}
       </header>
 
-      {downloads.length > 0 && (
-        <section className="dl-section">
-          <div className="dl-header">
-            <span className="section-label">Downloads</span>
-            {finishedCount > 0 && (
-              <button
-                className="link-btn"
-                title="Remove finished, failed, and cancelled items (files already saved are not deleted)"
-                onClick={() => clear()}
-              >
-                Clear finished{finishedCount > 1 ? ` (${finishedCount})` : ''}
-              </button>
-            )}
-          </div>
-          {/* ✕ here only forgets the finished job; a detection still on this tab drops back into Detected. */}
-          {downloads.map((d) => row(d, (det) => clear(det.id)))}
-        </section>
+      {paused && (
+        <div className="banner paused" role="status">
+          <span>Detection is paused. New videos on this page won't be listed.</span>
+          <button onClick={() => setPaused(false)}>Resume</button>
+        </div>
       )}
 
-      {detected.length === 0 ? (
-        downloads.length === 0 && (
-          <p className="empty">No video streams detected on this tab yet. Play a video to detect it.</p>
-        )
-      ) : (
-        <>
-          {downloads.length > 0 && <div className="section-label">Detected</div>}
-          {[...supported, ...unsupported].map((d) =>
-            row(d, (det) => void send({ type: 'DISMISS_DETECTION', tabId: det.tabId, id: det.id })),
-          )}
-        </>
-      )}
+      <main>
+        {downloads.length > 0 && (
+          <section className="dl-section">
+            <div className="dl-header">
+              <h2 className="section-label">Downloads</h2>
+              {finishedCount > 0 && (
+                <button
+                  className="link-btn"
+                  title="Remove finished, failed, and cancelled items (files already saved are not deleted)"
+                  onClick={() => clear()}
+                >
+                  Clear finished{finishedCount > 1 ? ` (${finishedCount})` : ''}
+                </button>
+              )}
+            </div>
+            {/* Dismiss here only forgets the finished job; a detection still on this tab drops back into Detected. */}
+            {downloads.map((d) => row(d, (det) => clear(det.id)))}
+          </section>
+        )}
+
+        {detected.length === 0 ? (
+          downloads.length === 0 && (
+            <div className="empty">
+              <Icon name="video" size={28} />
+              {paused ? (
+                <>
+                  <p>Detection is paused</p>
+                  <button onClick={() => setPaused(false)}>Resume</button>
+                </>
+              ) : (
+                <>
+                  <p>No videos detected on this tab yet</p>
+                  <p className="hint">Play a video on the page. If it is already playing, reload the page.</p>
+                </>
+              )}
+            </div>
+          )
+        ) : (
+          <>
+            {downloads.length > 0 && <h2 className="section-label">Detected</h2>}
+            {[...supported, ...unsupported].map((d) =>
+              row(d, (det) => void send({ type: 'DISMISS_DETECTION', tabId: det.tabId, id: det.id })),
+            )}
+          </>
+        )}
+      </main>
     </div>
   );
 }

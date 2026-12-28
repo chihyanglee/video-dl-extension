@@ -14,6 +14,16 @@ export function tabIdOfDetectionsKey(key: string): number | undefined {
 }
 
 /**
+ * storage.session — one HLS/DASH download's `JobRecord`. Only the service worker
+ * writes it (background/jobs.ts); the side panel reads and watches it.
+ */
+export const jobKey = (detectionId: string): string => `job:${detectionId}`;
+
+/** Inverse of `jobKey`; undefined for any other key. */
+export const detectionIdOfJobKey = (key: string): string | undefined =>
+  key.startsWith('job:') ? key.slice('job:'.length) : undefined;
+
+/**
  * storage.session — the job id whose output (shared/jobFiles.ts) Chrome is
  * copying into Downloads as this download; the service worker deletes the
  * job's files when the download ends.

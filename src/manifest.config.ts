@@ -2,10 +2,18 @@ import { defineManifest } from '@crxjs/vite-plugin';
 
 export default defineManifest({
   manifest_version: 3,
-  name: 'Video DL — HLS Downloader',
+  name: 'Video DL — Stream Downloader',
   version: '0.1.0',
-  description: 'Detect non-DRM HLS streams, preview, and download as MP4 (ffmpeg.wasm, no companion app).',
+  description:
+    'Detect non-DRM HLS and DASH streams and direct video files, preview them, and download as MP4. No companion app.',
   minimum_chrome_version: '116',
+  // Paths are relative to public/, which is copied to the root of dist/.
+  icons: {
+    16: 'icons/icon-16.png',
+    32: 'icons/icon-32.png',
+    48: 'icons/icon-48.png',
+    128: 'icons/icon-128.png',
+  },
   background: {
     service_worker: 'src/background/index.ts',
     type: 'module',
@@ -15,6 +23,10 @@ export default defineManifest({
   },
   action: {
     default_title: 'Video DL',
+    default_icon: {
+      16: 'icons/icon-16.png',
+      32: 'icons/icon-32.png',
+    },
   },
   permissions: [
     'webRequest',

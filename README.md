@@ -1,4 +1,4 @@
-# Video DL — HLS Downloader (Chrome MV3)
+# Video DL — Stream Downloader (Chrome MV3)
 
 A pure-extension Chrome (Manifest V3) video downloader. It detects **non-DRM HLS
 and DASH streams plus direct video files** on any page, lists them in a side
@@ -26,8 +26,10 @@ ffmpeg.wasm in the browser.
 - **Direct files**: fetched in the side panel and saved as a blob (no ffmpeg).
   The fetch carries the page `Referer` via a scoped `declarativeNetRequest` rule
   so hotlink-protected CDNs don't return a 403 error page.
-- **Side panel UI** (React): per-tab stream list, toolbar badge count, refresh.
-- **Dev mode** (`</>` toggle): per-detection debug block — manifest URL, captured
+- **Side panel UI** (React): per-tab stream list, toolbar badge count, pause
+  detection, clear the list (with undo), light and dark themes. Downloads are
+  listed whichever tab is active, and survive closing the panel.
+- **Dev mode** (the `<>` toggle in the header): per-detection debug block — manifest URL, captured
   headers, dedup id, variants, plus live **Probe** (HTTP status + content-type)
   and **View manifest** tools for diagnosing detection/preview issues.
 - **Lazy thumbnails** captured to `<canvas>` and cached in `chrome.storage` —
@@ -129,7 +131,8 @@ video-dl-extension/
 └─ src/
    ├─ manifest.config.ts      # MV3 manifest (crxjs defineManifest)
    ├─ shared/
-   │  ├─ types.ts             # Detection, DownloadJob (source union), JobProgress
+   │  ├─ types.ts             # Detection, DownloadJob (source union), JobProgress, JobRecord
+   │  ├─ jobState.ts          # the panel's pure decisions about job records
    │  ├─ messages.ts          # typed runtime message channel (Message, send, onMessage)
    │  ├─ storage.ts           # chrome.storage keys shared between contexts
    │  ├─ jobFiles.ts          # a download job's files on disk (OPFS)
@@ -142,7 +145,8 @@ video-dl-extension/
    │  ├─ index.ts             # SW entry: badge, routing, starting jobs, saving files
    │  ├─ detect.ts            # webRequest: spot candidates + capture headers
    │  ├─ classify.ts          # candidate → Detection (fetch + parse + de-dup)
-   │  └─ store.ts             # per-tab detection list (storage.session), sole writer
+   │  ├─ store.ts             # per-tab detection list (storage.session), sole writer
+   │  └─ jobs.ts              # HLS/DASH job records (storage.session), sole writer
    ├─ offscreen/
    │  ├─ offscreen.html
    │  ├─ index.ts             # job queue: fetch tracks (HLS / DASH) → mux → save
@@ -155,14 +159,18 @@ video-dl-extension/
       ├─ main.tsx
       ├─ App.tsx              # layout: header, Downloads section, Detected list
       ├─ useDetections.ts     # active tab + its live detection list
-      ├─ useJobs.ts           # download jobs; runs direct-file downloads
-      ├─ StreamRow.tsx        # row: thumbnail, quality, download, progress
+      ├─ useJobs.ts           # download jobs (stored records + the panel's own); direct files
+      ├─ usePendingClear.ts   # "clear list" with undo
+      ├─ StreamRow.tsx        # row: name, quality, download, progress, errors
+      ├─ format.ts            # row text: durations, sizes, job status, error messages
+      ├─ Thumb.tsx            # poster frame + preview on hover / click / keyboard
+      ├─ HoverPreview.tsx     # the mini-player (hls.js / native)
       ├─ DebugPanel.tsx       # dev-mode inspector: probe + manifest viewer
-      ├─ HoverPreview.tsx     # on-hover mini-player (hls.js / native)
+      ├─ icons.tsx            # the panel's icon set
       ├─ fetch.ts             # fetchBlob (thumbnails) / probe, with the page's Referer
       ├─ thumbnail.ts         # poster frame: <video> → canvas → dataURL
       ├─ thumbnail-cache.ts   # bounded thumbnail cache (storage.local)
-      └─ styles.css
+      └─ styles.css           # colour tokens (dark + light) and all panel styles
 ```
 
 ---
@@ -203,8 +211,9 @@ pnpm serve:test # serve test/ at http://localhost:8080
 2. Open <http://localhost:8080/hls-test.html>.
 3. Pick **“Mux — Tears of Steel”** and press **Load** (this fetches the
    `.m3u8`, triggering detection).
-4. Open the side panel — the stream appears with a thumbnail. Hover to preview.
-5. Choose a quality and click **Download MP4**. The file lands in your Downloads
+4. Open the side panel — the stream appears with a thumbnail. Hover it (or
+   click / focus it) to preview.
+5. Choose a quality and click **Download**. The file lands in your Downloads
    folder once the fetch → remux pipeline completes.
 
 To test the AES-128 path, append your own encrypted VOD URL:
@@ -255,6 +264,8 @@ Chrome (`CHROME_PATH` overrides the lookup) and `ffmpeg` + `ffprobe` on PATH.
 | `cancel-early` | cancelling before the offscreen document exists |
 | `crash` | the offscreen document dies mid-job: the panel reports it, a retry works |
 | `panel-close` | the panel goes away mid-thumbnail without leaving a `Referer` rule |
+| `reopen` | the panel is reopened mid-job, on another page: the job is listed, can be cancelled, and ends right with the panel closed |
+| `clear-undo` | "clear list" hides rows until its undo window closes: undo keeps them, expiry dismisses them |
 | `big` (opt-in) | a 2.2 GB stream (`E2E_BIG_GB` to change): cancel mid-remux with a job queued behind it, then a full download with the service worker stopped half-way |
 
 Cases also check that the offscreen document closed itself and that no

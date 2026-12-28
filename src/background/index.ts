@@ -5,6 +5,7 @@ import { addRefererRule, hostFilter, removeRefererRule } from '../shared/request
 import { savingKey, tabIdOfDetectionsKey } from '../shared/storage';
 import { isTerminal, type Detection, type DownloadJob } from '../shared/types';
 import { registerDetection } from './detect';
+import { clearJobs, createJob, isSaved, markQueued, recordProgress, renameJob } from './jobs';
 import { clearTab, patchDetection, removeDetection } from './store';
 
 // The service worker. Chrome kills it after ~30 s idle — even mid-download,
@@ -32,7 +33,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 });
 
 // --- Badge: number of downloadable detections, straight from the store ---
-void chrome.action.setBadgeBackgroundColor({ color: '#2563eb' });
+void chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
+void chrome.action.setBadgeTextColor({ color: '#1c1403' });
 chrome.storage.session.onChanged.addListener((changes) => {
   for (const [key, change] of Object.entries(changes)) {
     const tabId = tabIdOfDetectionsKey(key);
@@ -89,17 +91,31 @@ async function startJob(job: DownloadJob): Promise<void> {
   throw new Error('Could not start the download (offscreen document did not respond)');
 }
 
+/** `startJob`, with its outcome in the job's record for any panel to see. */
+async function startRecordedJob(job: DownloadJob, detection: Detection): Promise<void> {
+  await createJob(detection, job.jobId); // before the job can report anything
+  try {
+    await startJob(job);
+  } catch (e) {
+    const { jobId, detectionId } = job;
+    await recordProgress({ jobId, detectionId, phase: 'error', error: String(e) });
+    throw e;
+  }
+  await markQueued(job.detectionId, job.jobId);
+}
+
 // --- Saving a job's output ---
 // The MP4 is a file on disk (shared/jobFiles.ts). Chrome copies it into
 // Downloads after download() returns, so the file has to stay until that
 // download ends; the download id → job id link lives in storage.session.
 
-async function saveJobOutput(url: string, filename: string, jobId: string): Promise<void> {
+async function saveJobOutput(url: string, filename: string, jobId: string): Promise<number> {
   const id = await chrome.downloads.download({ url, filename, saveAs: false });
   await chrome.storage.session.set({ [savingKey(id)]: jobId });
   // A small file can be done before onChanged has the link to act on.
   const [item] = await chrome.downloads.search({ id });
   if (item?.state !== 'in_progress') await savingEnded(id);
+  return id;
 }
 
 async function savingEnded(downloadId: number): Promise<void> {
@@ -124,27 +140,41 @@ onMessage((msg) => {
       return clearTab(msg.tabId).then(ok);
 
     case 'RENAME_DETECTION':
-      return patchDetection(msg.tabId, msg.id, { customName: msg.name }).then(ok);
+      return Promise.all([
+        patchDetection(msg.tabId, msg.id, { customName: msg.name }),
+        renameJob(msg.id, msg.name),
+      ]).then(ok);
 
     case 'DISMISS_DETECTION':
       return removeDetection(msg.tabId, msg.id).then(ok);
 
     case 'START_DOWNLOAD':
-      return startJob(msg.job).then(ok);
+      return startRecordedJob(msg.job, msg.detection).then(ok);
+
+    case 'CLEAR_JOBS':
+      return clearJobs(msg.detectionId).then(ok);
 
     case 'SAVE_JOB_OUTPUT':
       // A same-origin blob: URL of the job's file. Replying only once the
       // download has started keeps the sender (and so the blob URL) alive
       // until Chrome holds its own reference.
-      return saveJobOutput(msg.url, msg.filename, msg.jobId).then(ok);
+      return saveJobOutput(msg.url, msg.filename, msg.jobId).then((downloadId) => ({ ok: true, downloadId }));
 
     case 'JOB_PROGRESS': {
-      // The side panel shows progress; here only the end of a job matters.
-      const { phase, jobId } = msg.progress;
-      if (!isTerminal(phase)) return undefined;
-      // A finished job's files go when its download ends (savingEnded).
-      const files = phase === 'done' ? undefined : removeJobFiles(jobId);
-      return Promise.all([removeRefererRule(jobRuleId(jobId)), files]).then(ok);
+      const { phase, jobId, detectionId } = msg.progress;
+      // Direct-file jobs have no record, so theirs is dropped there.
+      const recorded = recordProgress(msg.progress);
+      if (!isTerminal(phase)) return recorded.then(ok);
+      // A finished job's files go when its download ends (savingEnded). The
+      // first end wins here too: a failure reported after the job's own "done"
+      // (the panel's watchdog can lose that race) must not delete an output
+      // Chrome is still copying.
+      const files = recorded
+        .then(() => phase === 'done' || isSaved(detectionId, jobId))
+        .then((saved) => (saved ? undefined : removeJobFiles(jobId)));
+      // The reply waits for the record: the offscreen document closes on it, and
+      // a panel that finds no document must already see how the job ended.
+      return Promise.all([recorded, removeRefererRule(jobRuleId(jobId)), files]).then(ok);
     }
 
     default:

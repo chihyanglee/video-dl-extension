@@ -9,8 +9,8 @@ interface Props {
 }
 
 /**
- * On-mount mini-player. Mounted only while a row is hovered (parent controls
- * lifetime), so at most one instance is live at a time. HLS streams go through
+ * On-mount mini-player. Mounted only while a row is previewing (parent controls
+ * lifetime, and keeps it to one instance across the panel). HLS streams go through
  * hls.js; direct files play natively (cross-origin playback needs no CORS).
  */
 export function HoverPreview({ url, native, referer }: Props) {
@@ -65,7 +65,6 @@ export function HoverPreview({ url, native, referer }: Props) {
       playsInline
       loop
       className="hover-preview"
-      style={{ width: '100%', borderRadius: 6, background: '#000' }}
     />
   );
 }

@@ -232,6 +232,9 @@ const CASES = {
   crash: { url: '/slow/hls-ts/master.m3u8', scenario: 'crash' },
   // A stream no other case loads, so its thumbnail can't come from the cache.
   'panel-close': { url: '/slow/hls-fmp4/master.m3u8', scenario: 'panelClose' },
+  // Likewise its own stream; two tracks fetched in turn, so there is time to act.
+  reopen: { url: '/slow/dash/manifest.mpd', scenario: 'reopen' },
+  'clear-undo': { url: '/hls-ts/master.m3u8', scenario: 'clearUndo' },
   ...(BIG ? { big: { url: '/big/index.m3u8', expected: 'big', scenario: 'big' } } : {}),
 };
 const wanted = process.argv.slice(2);
@@ -309,7 +312,7 @@ try {
         return (
           el && {
             name: el.querySelector('input.name').value,
-            phase: el.querySelector('.phase')?.textContent ?? null, // set while a job is running
+            phase: el.querySelector('.phase')?.dataset.phase ?? null, // set while a job is running
             saved: !!el.querySelector('.saved'),
             error: el.querySelector('.err')?.textContent ?? null,
             canDownload: !!el.querySelector('button.dl'),
@@ -573,7 +576,88 @@ try {
     return 'no Referer rule left by the page that went away mid-thumbnail';
   };
 
+  // A download outlives the panel that started it, and the page it came from: a
+  // reopened panel still lists it, can cancel it, and learns how it ended.
+  const reopenScenario = async (name, c) => {
+    const panelUrl = panel.url();
+    const running = () => until('the job to be running', 30_000, async () => {
+      const phase = (await row(c.url))?.phase;
+      return phase && !phase.startsWith('preparing');
+    });
+    const listedRunning = async () => {
+      const r = await until('the running job to be listed again', 5_000, () => row(c.url));
+      if (!r.phase) throw new Error(`the job is listed but not running: ${JSON.stringify(r)}`);
+    };
+    const saved = () => until('the row to show as saved', 5_000, async () => (await row(c.url))?.saved);
+
+    await open(name, [c.url]);
+    await until('a thumbnail', 30_000, async () => (await row(c.url)).hasThumbnail);
+    await inRow(c.url, 'button.dl');
+    await running();
+    await site.goto(`${origin}/page.html?case=elsewhere`); // clears the tab's detections
+    await panel.reload();
+    await listedRunning();
+    await inRow(c.url, '.progress button'); // cancel
+    await until('the job to show as cancelled', 30_000, async () => idle(await row(c.url)));
+    await offscreenClosed();
+    await noRefererRules();
+    if (fs.existsSync(path.join(DOWNLOADS, `e2e-${name}.mp4`))) throw new Error('the cancelled job still saved a file');
+
+    // Again: reopened mid-job, then closed until the job is over.
+    await inRow(c.url, 'button.dl');
+    await running();
+    await panel.reload();
+    await listedRunning();
+    await panel.goto('about:blank');
+    await offscreenClosed();
+    await sleep(3_000); // longer than the panel's watchdog waits
+    await panel.goto(panelUrl);
+    await saved();
+    await sleep(3_000);
+    const summary = await finished(c.url, `e2e-${name}.mp4`, expected.default);
+    await noRefererRules();
+    await panel.reload();
+    await saved();
+    // The record remembers which download it became ("Show in folder").
+    const downloadId = await panel.evaluate(async () => {
+      const all = await chrome.storage.session.get(null);
+      return Object.entries(all).find(([k]) => k.startsWith('job:'))?.[1].progress.downloadId;
+    });
+    if (typeof downloadId !== 'number') throw new Error(`no downloadId in the job's record: ${downloadId}`);
+    return `cancelled from a reopened panel; finished with the panel closed: ${summary}`;
+  };
+
+  // "Clear list" only hides rows until its undo window (5 s) closes: Undo
+  // brings them back for good, and without it they are dismissed for real.
+  const clearUndoScenario = async (name, c) => {
+    const click = (selector) => panel.$eval(selector, (b) => b.click());
+    const clear = 'button[aria-label="Clear detected list"]';
+    const stored = () =>
+      panel.evaluate(async () => {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        const key = `detections:${tab.id}`;
+        return ((await chrome.storage.session.get(key))[key] ?? []).length;
+      });
+
+    await open(name, [c.url]);
+    await click(clear);
+    await until('the row to be hidden', 5_000, async () => !(await row(c.url)));
+    if (!(await stored())) throw new Error('the detection was dismissed before the undo window closed');
+    await click('header .banner button'); // Undo
+    await until('the row to come back', 5_000, () => row(c.url));
+    await sleep(6_000); // past the window: an undone clear must not be committed
+    if (!(await row(c.url)) || !(await stored())) throw new Error('the clear was committed although it was undone');
+
+    await click(clear);
+    await until('the clear to be committed', 10_000, async () => !(await stored()));
+    if (await row(c.url)) throw new Error('the row is back after its clear was committed');
+    await noRefererRules();
+    return 'undo kept the detection; an expired clear dismissed it';
+  };
+
   const SCENARIOS = {
+    reopen: reopenScenario,
+    clearUndo: clearUndoScenario,
     paused: pausedScenario,
     big: bigScenario,
     broken: brokenScenario,
@@ -601,6 +685,8 @@ try {
         .evaluate(async () => {
           const left = await chrome.declarativeNetRequest.getSessionRules();
           await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: left.map((r) => r.id) });
+          const stored = Object.keys(await chrome.storage.session.get(null));
+          await chrome.storage.session.remove(stored.filter((k) => k.startsWith('job:')));
         })
         .catch(() => void 0);
     }

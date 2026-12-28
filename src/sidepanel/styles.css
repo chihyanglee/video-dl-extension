@@ -1,25 +1,67 @@
+/* Colour tokens. Components use these, never a raw colour, so both themes stay
+   in step. Dark is the default; light follows the browser. Pairs were checked
+   for contrast: text ≥ 4.5:1, control boundaries and focus rings ≥ 3:1. */
 :root {
+  color-scheme: dark; /* native parts (select popup, scrollbars) match */
   --bg: #0f1115;
   --panel: #171a21;
   --surface-2: #1f2430; /* inputs, buttons, hover fills */
-  --border: #2b313d; /* slightly lifted so dividers read on dark */
+  --inset: #12151c; /* wells: code, manifest viewer */
+  --border: #2b313d; /* dividers, card edges (decorative) */
   --border-strong: #39414f;
+  --control-border: #5b6577; /* the edge of something you can operate (3:1) */
+  --track: #3a4252; /* progress-bar track */
   --text: #e6e9ef;
-  --muted: #98a1b3; /* ≥4.5:1 on --panel */
-  --accent: #f59e0b; /* amber — action/brand (not the generic AI blue) */
+  --muted: #98a1b3;
+  --accent: #f59e0b; /* amber fill: the primary action */
   --accent-hover: #fbbf24;
   --accent-active: #d97706;
-  --on-accent: #1c1403; /* dark text: amber is too bright for white (fails 4.5:1) */
-  --ok: #16a34a; /* green stays the success signal regardless of brand */
-  --ok-fg: #4ade80; /* lighter green for text/chips on dark */
-  --danger: #ef4444;
+  --on-accent: #1c1403; /* dark text: amber is too bright for white */
+  --accent-line: #f59e0b; /* amber as a line: focus ring, active edge, progress fill */
+  --accent-fg: #fbbf24; /* amber as text or icon */
+  --accent-tint: rgba(245, 158, 11, 0.14); /* amber wash: active row, toggled-on control */
+  --ok: #16a34a;
+  --on-ok: #04210e; /* dark text: white on this green is only 3.3:1 */
+  --ok-fg: #4ade80;
+  --ok-tint: rgba(22, 163, 74, 0.14);
+  --ok-border: rgba(22, 163, 74, 0.4);
+  --danger: #ef4444; /* fill only; icons on it use --on-danger */
+  --on-danger: #fff;
+  --danger-fg: #f87171; /* red as text */
+  --danger-tint: rgba(239, 68, 68, 0.16);
+  --thumb-bg: #000; /* letterbox, in both themes */
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f3f4f6;
+    --panel: #fff;
+    --surface-2: #eceef2;
+    --inset: #f6f7f9;
+    --border: #d8dce3;
+    --border-strong: #b9c0cc;
+    --control-border: #8a93a3;
+    --track: #dfe3ea;
+    --text: #171a21;
+    --muted: #586174;
+    --accent-line: #b45309; /* amber is too pale to draw a line on white */
+    --accent-fg: #9a4a07;
+    --accent-tint: rgba(245, 158, 11, 0.16);
+    --ok-fg: #166534;
+    --ok-tint: rgba(22, 163, 74, 0.12);
+    --ok-border: rgba(22, 163, 74, 0.45);
+    --danger: #dc2626;
+    --danger-fg: #b91c1c;
+    --danger-tint: rgba(220, 38, 38, 0.1);
+  }
 }
 
 * { box-sizing: border-box; }
 
 /* Keyboard focus is visible on every control (was only on a few). */
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-line);
   outline-offset: 1px;
   border-radius: 4px;
 }
@@ -38,102 +80,104 @@ body {
 
 .app { padding: 10px; }
 
-header {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  margin-bottom: 10px;
+/* Shared control base */
+select, button {
+  font: inherit;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  padding: 5px 9px;
+  min-height: 28px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
-header h1 { font-size: 15px; margin: 0; }
-.head-right { display: flex; align-items: center; gap: 8px; }
-.count { color: var(--muted); font-size: 12px; }
-.refresh {
+button:disabled { opacity: 0.5; cursor: default; }
+
+/* Square icon-only button. */
+.icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 4px;
+  width: 28px;
+  height: 28px;
+  min-height: 0;
+  padding: 0;
   color: var(--muted);
   background: transparent;
   border: 1px solid transparent;
   border-radius: 6px;
-  cursor: pointer;
-  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
 }
-.refresh:hover:not(:disabled) { color: var(--text); background: var(--surface-2); border-color: var(--border); }
-.refresh:active:not(:disabled) svg { transform: rotate(-90deg); transition: transform 0.2s ease; }
-.refresh:disabled { opacity: 0.4; cursor: default; }
-.refresh svg { display: block; }
-
-.devtoggle {
-  font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
-  padding: 4px 6px;
-  color: var(--muted);
-  background: transparent;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  cursor: pointer;
-  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+.icon-btn:hover:not(:disabled) { color: var(--text); background: var(--surface-2); border-color: var(--border); }
+/* Listed with :hover too: a toggle must look on while still under the pointer that pressed it. */
+.icon-btn.on,
+.icon-btn[aria-pressed="true"],
+.icon-btn.on:hover:not(:disabled),
+.icon-btn[aria-pressed="true"]:hover:not(:disabled) {
+  color: var(--accent-fg);
+  background: var(--accent-tint);
+  border-color: var(--accent-line);
 }
-.devtoggle:hover { color: var(--text); }
-.devtoggle.on { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
 
-/* Dev debug block */
-.dev {
+/* Negative margins: the stuck header spans the panel, over .app's padding. */
+header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  margin: -10px -10px 10px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+.head-row { display: flex; align-items: center; justify-content: space-between; }
+header h1 { font-size: 15px; margin: 0; }
+.head-right { display: flex; align-items: center; gap: 8px; }
+.count { color: var(--muted); font-size: 12px; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin-top: 8px;
-  font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
-  background: #12151c;
+  padding: 6px 8px;
+  font-size: 12px;
+  background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 6px 8px;
 }
-.dev > summary { cursor: pointer; color: var(--muted); user-select: none; display: flex; align-items: center; gap: 8px; }
-.dev-copy {
-  font: inherit;
-  margin-left: auto;
-  padding: 2px 8px;
-  color: var(--text);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  cursor: pointer;
+.banner button { flex: none; }
+.banner.paused {
+  margin: 0 0 10px;
+  background: var(--accent-tint);
+  border-color: var(--accent-line);
 }
-.dev-copy:hover { border-color: var(--accent); }
-.dev-copy.copied { color: #fff; background: var(--ok); border-color: var(--ok); }
-.dev-row { display: flex; gap: 8px; margin-top: 4px; }
-.dev-k { flex: 0 0 56px; color: var(--muted); }
-.dev-v { flex: 1; min-width: 0; color: var(--text); white-space: pre-wrap; word-break: break-all; }
-.dev-mono { white-space: pre-wrap; }
-.dev-v[title] { cursor: copy; }
-.dev-actions { display: flex; gap: 6px; margin-top: 6px; }
-.dev-actions button {
-  font: inherit;
-  padding: 3px 10px;
-  color: var(--text);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  cursor: pointer;
-}
-.dev-actions button:hover:not(:disabled) { border-color: var(--accent); }
-.dev-actions button:disabled { opacity: 0.5; cursor: default; }
-.dev-manifest {
-  margin: 6px 0 0;
-  padding: 6px 8px;
-  max-height: 200px;
-  overflow: auto;
-  background: #0b0d12;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  white-space: pre-wrap;
-  word-break: break-all;
-  color: var(--text);
-}
+.text-icon-btn { display: inline-flex; align-items: center; gap: 4px; }
 
-.empty { color: var(--muted); font-size: 12px; }
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 32px 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+}
+.empty p { margin: 0; }
+.empty p:first-of-type { color: var(--text); }
 
 /* Section grouping (Downloads / Detected) */
 .section-label {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -162,6 +206,7 @@ header h1 { font-size: 15px; margin: 0; }
 .link-btn {
   font-size: 11px;
   font-weight: 600;
+  min-height: 24px;
   padding: 3px 8px;
   color: var(--muted);
   background: transparent;
@@ -172,9 +217,11 @@ header h1 { font-size: 15px; margin: 0; }
 }
 .link-btn:hover { color: var(--text); background: var(--surface-2); border-color: var(--border); }
 
+/* ---- Rows (StreamRow.tsx) ---- */
 .row {
   display: flex;
-  gap: 10px;
+  flex-direction: column;
+  gap: 6px;
   padding: 8px;
   margin-bottom: 8px;
   background: var(--panel);
@@ -183,110 +230,109 @@ header h1 { font-size: 15px; margin: 0; }
   border-radius: 8px;
   transition: border-color 0.15s ease, background 0.15s ease;
 }
-.row--disabled { opacity: 0.55; }
 /* The download in progress stands out and (with active-first sort) stays on top. */
 .row--active {
-  border-left-color: var(--accent);
-  background: linear-gradient(90deg, rgba(245, 158, 11, 0.1), transparent 40%), var(--panel);
+  border-left-color: var(--accent-line);
+  background: linear-gradient(90deg, var(--accent-tint), transparent 40%), var(--panel);
 }
 
-.thumb {
-  width: 120px;
-  flex: 0 0 120px;
-  aspect-ratio: 16 / 9;
-  background: #000;
-  border-radius: 6px;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.thumb img { width: 100%; height: 100%; object-fit: cover; }
-.thumb-placeholder { color: var(--muted); font-size: 18px; }
-
+.head { display: flex; align-items: center; gap: 4px; min-height: 28px; }
+.body { display: flex; gap: 10px; align-items: flex-start; }
 .meta { flex: 1; min-width: 0; }
-.head { display: flex; align-items: center; gap: 4px; }
+
+.name-hint { display: flex; flex: 0 0 auto; color: var(--muted); }
 .name {
   flex: 1;
   min-width: 0;
+  font: inherit;
   font-weight: 600;
-  font-size: 13px;
-  padding: 2px 6px;
+  padding: 3px 6px;
+  text-overflow: ellipsis;
   background: transparent;
   border: 1px solid transparent;
   border-radius: 5px;
   color: var(--text);
 }
-.name:hover { border-color: var(--border); }
-.name:focus { border-color: var(--accent); background: var(--surface-2); outline: none; }
+.name:not(:read-only):hover { border-color: var(--control-border); }
+.name:not(:read-only):focus { border-color: var(--accent-line); background: var(--surface-2); }
+.name:focus-visible { outline-offset: -1px; } /* ring sits on the border, not doubled around it */
+.name:read-only { padding-left: 0; }
 .ext { color: var(--muted); font-size: 11px; flex: 0 0 auto; }
-.dismiss {
-  flex: 0 0 auto;
-  padding: 2px 6px;
-  line-height: 1;
+.row .dismiss { flex: 0 0 auto; }
+.row .head .dismiss:hover { /* must outrank .icon-btn:hover */ color: var(--on-danger); background: var(--danger); }
+
+.sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  margin-bottom: 6px;
   color: var(--muted);
-  background: transparent;
-  border: 1px solid transparent;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
-.dismiss:hover { color: #fff; background: var(--danger); border-color: var(--danger); }
-.sub { color: var(--muted); font-size: 11px; margin: 2px 0 6px; font-variant-numeric: tabular-nums; }
 .kind {
-  display: inline-block;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.04em;
-  padding: 1px 5px;
+  padding: 0 5px;
   border-radius: 4px;
   background: var(--surface-2);
-  color: var(--muted);
   border: 1px solid var(--border-strong);
 }
+.aes { display: inline-flex; align-items: center; gap: 3px; }
 
-.actions { display: flex; gap: 8px; align-items: center; }
-
-/* Shared control base */
-select, button {
-  font: inherit;
-  background: var(--surface-2);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 5px 9px;
-  cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+.actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex: 0 0 auto;
 }
 
 /* Quality selector: fills available width, custom caret (no bulky native UI) */
 .actions select {
-  flex: 1 1 auto;
+  flex: 1 1 110px;
   min-width: 0;
   text-overflow: ellipsis;
   appearance: none;
   -webkit-appearance: none;
   padding-right: 26px;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238b93a3' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  /* A data URI can't read variables: a mid grey that works in both themes. */
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%237d8799' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 8px center;
 }
-.actions select:hover { border-color: var(--border-strong); }
-.actions select:focus-visible { outline: none; border-color: var(--accent); }
 
-/* Primary action: one refined CTA, compact and right-aligned */
+/* The one primary action */
 .actions .dl {
-  flex: 0 0 auto;
   font-weight: 600;
   padding: 5px 14px;
-  color: var(--on-accent); /* dark text — amber is too bright for white */
+  color: var(--on-accent);
   background: var(--accent);
   border-color: var(--accent);
 }
 .actions .dl:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 .actions .dl:active { background: var(--accent-active); border-color: var(--accent-active); }
-.actions .dl:focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 1px; }
 
-/* Done: a clear green success chip + a quiet re-download (not a near-identical CTA) */
+/* After saving, neither follow-up competes with the success chip. */
+.actions .quiet,
+.actions .dl--secondary {
+  font-weight: 500;
+  padding: 5px 9px;
+  color: var(--muted);
+  background: var(--surface-2);
+  border-color: var(--control-border);
+}
+.actions .quiet:hover,
+.actions .dl--secondary:hover {
+  color: var(--text);
+  background: var(--surface-2);
+  border-color: var(--accent-line);
+}
+
 .saved {
-  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -294,23 +340,149 @@ select, button {
   font-size: 12px;
   padding: 4px 9px;
   color: var(--ok-fg);
-  background: rgba(22, 163, 74, 0.14);
-  border: 1px solid rgba(22, 163, 74, 0.4);
+  background: var(--ok-tint);
+  border: 1px solid var(--ok-border);
   border-radius: 6px;
 }
-.actions .dl--secondary {
-  font-weight: 500;
-  color: var(--muted);
-  background: var(--surface-2);
-  border-color: var(--border-strong);
+
+.bar-line { display: flex; align-items: center; gap: 8px; }
+.bar { flex: 1; height: 6px; background: var(--track); border-radius: 3px; overflow: hidden; }
+.percent { flex: 0 0 auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.bar-fill {
+  width: 100%;
+  height: 100%;
+  background: var(--accent-line);
+  transform-origin: left;
+  transition: transform 0.2s;
 }
-.actions .dl--secondary:hover { color: var(--text); background: var(--surface-2); border-color: var(--accent); }
+/* Unknown amount. With reduced motion the animation is off and this stays a
+   partial fill, which still reads as busy. */
+.bar--busy .bar-fill { width: 40%; animation: bar-busy 1.2s ease-in-out infinite; }
+@keyframes bar-busy {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
+.progress-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+}
+.phase { min-width: 0; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.progress-line button { flex: 0 0 auto; font-size: 12px; }
 
-.progress { display: flex; align-items: center; gap: 8px; }
-.bar { flex: 1; height: 6px; background: var(--surface-2); border-radius: 3px; overflow: hidden; }
-.bar-fill { height: 100%; background: var(--accent); transition: width 0.2s; }
-.phase { font-size: 11px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* The reason is what the user needs from an unsupported row: full contrast. */
+.badge {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 12px;
+  padding: 3px 7px;
+  border-radius: 4px;
+}
+.badge .icon { flex: 0 0 auto; margin-top: 1px; }
+.badge--off { color: var(--text); background: var(--surface-2); }
+.badge--off .icon { color: var(--danger-fg); }
+.err {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin-top: 6px;
+  color: var(--danger-fg);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.err .icon { flex: 0 0 auto; margin-top: 1px; }
+.note { margin-top: 6px; color: var(--muted); font-size: 12px; }
 
-.badge { display: inline-block; font-size: 11px; padding: 2px 6px; border-radius: 4px; }
-.badge--off { background: #3a1f1f; color: #f3b1b1; }
-.err { color: var(--danger); font-size: 11px; }
+/* ---- Thumbnail + preview (Thumb.tsx, HoverPreview.tsx) ---- */
+.thumb {
+  position: relative;
+  flex: 0 0 104px;
+  align-self: flex-start;
+  width: 104px;
+  aspect-ratio: 16 / 9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: var(--thumb-bg);
+  border-radius: 6px;
+}
+/* Undo the shared button base, including its hover state. */
+button.thumb,
+button.thumb:hover:not(:disabled) {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: var(--thumb-bg);
+}
+.thumb:focus-visible { border-radius: 6px; }
+
+/* Stacked, so the poster stays mounted (no re-fade) under the preview. */
+.thumb img,
+.hover-preview,
+.thumb-skeleton { position: absolute; inset: 0; width: 100%; height: 100%; }
+.thumb img { object-fit: cover; animation: thumb-fade 0.2s ease; }
+.hover-preview { object-fit: contain; background: var(--thumb-bg); }
+
+.thumb-placeholder { display: flex; color: var(--muted); }
+.thumb-skeleton { background: var(--surface-2); animation: thumb-pulse 1.4s ease-in-out infinite; }
+
+/* The row isn't dimmed, only what's in the frame. */
+.thumb.is-unsupported > * { opacity: 0.5; }
+
+.thumb-badge {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  display: flex;
+  padding: 3px;
+  color: var(--on-accent);
+  background: var(--accent);
+  border-radius: 4px;
+  opacity: 0;
+}
+.thumb:hover .thumb-badge,
+.thumb:focus .thumb-badge { opacity: 1; }
+
+@keyframes thumb-fade { from { opacity: 0; } }
+@keyframes thumb-pulse { 50% { opacity: 0.4; } }
+
+/* ---- Debug inspector (DebugPanel.tsx) ---- */
+/* Dev debug block */
+.dev {
+  margin-top: 8px;
+  font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: var(--inset);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+.dev > summary { cursor: pointer; color: var(--muted); user-select: none; min-height: 24px; line-height: 24px; }
+.dev button { font: inherit; }
+.dev button:not(.icon-btn) { min-height: 24px; padding: 2px 10px; }
+.dev button:hover:not(:disabled) { border-color: var(--accent-line); }
+.dev button:disabled { opacity: 0.5; cursor: default; }
+.dev button.copied,
+.dev button.copied:hover:not(:disabled) { color: var(--on-ok); background: var(--ok); border-color: var(--ok); }
+.dev-row { display: flex; gap: 8px; margin-top: 4px; }
+.dev-k { flex: 0 0 56px; color: var(--muted); }
+.dev-v { flex: 1; min-width: 0; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.dev-row .icon-btn { flex: 0 0 auto; align-self: flex-start; }
+.dev-actions { display: flex; gap: 6px; margin-top: 6px; }
+.dev-manifest {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  max-height: 200px;
+  overflow: auto;
+  background: var(--inset);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+/* Heard, not seen: the copy confirmation for screen readers. */
+.dev-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
