@@ -6,10 +6,10 @@ Guidance for AI agents working in this repository.
 
 A Chrome **Manifest V3** extension that detects non-DRM **HLS** and **DASH**
 streams plus **direct video files**, previews them in a side panel, and downloads
-a selected quality as `.mp4` using **ffmpeg.wasm** — pure extension, **no native
-companion app** (the Video DownloadHelper v10 model). Authoritative design +
-decision log: `SPEC.md` (§1b is the current phase-2 scope). Status, build, and
-usage: `README.md`.
+them: a selected HLS/DASH quality as `.mp4` using **ffmpeg.wasm**, a direct file
+as it is. Pure extension, **no native companion app** (the Video DownloadHelper
+v10 model). `SPEC.md` is the source of truth for scope, reliability and risks;
+build and usage: `README.md`.
 
 ## Commands
 
@@ -118,7 +118,8 @@ closes itself when its queue is empty.
 `JobRecord`), `jobState.ts` (the panel's pure decisions about job records),
 `messages.ts` (the `Message` union, `send`, `onMessage`), `storage.ts` (shared
 storage keys), `jobFiles.ts` (a job's files on disk), `request.ts` (how a page's
-media is re-requested: cookies, `Authorization`, Referer rules), `m3u8.ts`, `mpd.ts`, `file.ts`, `hash.ts`.
+media is re-requested: cookies, `Authorization`, Referer rules), `m3u8.ts`,
+`mpd.ts`, `file.ts`, `hash.ts`.
 
 ### How data moves
 
@@ -137,17 +138,18 @@ that key. Writing the list *is* the notification; there is nothing to broadcast.
    it is acked.
 3. Offscreen document queues the job (one at a time) and broadcasts
    `JOB_PROGRESS`. The service worker writes it into the record (the first
-   terminal phase wins; unchanged phase + percent is not written) and, on a
-   terminal phase, removes the Referer rule. The panel shows the record, not
+   terminal phase wins; unchanged phase + percent + bytes is not written) and, on
+   a terminal phase, removes the Referer rule. The panel shows the record, not
    the message, so a reopened panel sees running and finished jobs alike.
    `CLEAR_JOBS` removes finished records.
 4. The tracks and the output are files in `jobs/<jobId>/` on disk (OPFS,
    `shared/jobFiles.ts`); a direct file is one `file.<ext>` there, with no
-   ffmpeg, and its whole download is the `saving` phase. Offscreen sends `SAVE_JOB_OUTPUT` with a blob URL of
-   the output; the service worker calls `chrome.downloads` (offscreen documents
-   don't have it) and deletes the job's files when that download ends. It also
-   deletes them on a failed/cancelled job's terminal `JOB_PROGRESS`, and all of
-   them at browser startup.
+   ffmpeg, and its whole download is the `saving` phase. Offscreen sends
+   `SAVE_JOB_OUTPUT` with a blob URL of the output; the service worker calls
+   `chrome.downloads` (offscreen documents don't have it) and deletes the job's
+   files when that download ends. It also deletes them on a failed/cancelled
+   job's terminal `JOB_PROGRESS`, and all of them at browser startup and on
+   extension install/update.
 5. Cancel goes panel → offscreen directly (`CANCEL_DOWNLOAD`). The panel
    repeats it when the job next shows signs of life (a `JOB_PROGRESS` or a
    record change), because a cancel sent before the offscreen document exists
