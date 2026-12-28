@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { refererFor } from '../shared/request';
 import type { Detection, Variant } from '../shared/types';
 import { probe, type ProbeResult } from './fetch';
+import { Icon } from './icons';
 
 function variantLine(v: Variant): string {
   const label = v.height ? `${v.height}p` : v.resolution || (v.bandwidth ? `${Math.round(v.bandwidth / 1000)}kbps` : 'default');
@@ -50,15 +51,22 @@ export function DebugPanel({ detection }: { detection: Detection }) {
 
   return (
     <details className="dev" open>
-      <summary>
-        debug
-        <button
-          className={`dev-copy${copied === 'info' ? ' copied' : ''}`}
-          onClick={(e) => { e.preventDefault(); copyInfo(); }}
-        >
-          {copied === 'info' ? 'Copied ✓' : 'Copy info'}
+      <summary>debug</summary>
+
+      <div className="dev-actions">
+        <button className={copied === 'info' ? 'copied' : undefined} onClick={copyInfo}>
+          {copied === 'info' ? (
+            <>
+              <Icon name="check" size={12} /> Copied
+            </>
+          ) : (
+            'Copy info'
+          )}
         </button>
-      </summary>
+      </div>
+      <span className="dev-status" role="status">
+        {copied ? 'Copied' : ''}
+      </span>
 
       <div className="dev-row">
         <span className="dev-k">kind</span>
@@ -70,31 +78,34 @@ export function DebugPanel({ detection }: { detection: Detection }) {
       </div>
       <div className="dev-row">
         <span className="dev-k">url</span>
-        <span
-          className="dev-v dev-mono"
-          title={copied === 'url' ? 'Copied ✓' : 'Click to copy'}
+        <span className="dev-v">{detection.manifestUrl}</span>
+        <button
+          type="button"
+          className={`icon-btn${copied === 'url' ? ' copied' : ''}`}
+          aria-label="Copy URL"
+          title="Copy URL"
           onClick={() => copy(detection.manifestUrl, 'url')}
         >
-          {detection.manifestUrl}
-        </span>
+          <Icon name={copied === 'url' ? 'check' : 'copy'} size={14} />
+        </button>
       </div>
       {detection.headers.referer && (
         <div className="dev-row">
           <span className="dev-k">referer</span>
-          <span className="dev-v dev-mono">{detection.headers.referer}</span>
+          <span className="dev-v">{detection.headers.referer}</span>
         </div>
       )}
       <div className="dev-row">
         <span className="dev-k">page</span>
-        <span className="dev-v dev-mono">{detection.pageUrl}</span>
+        <span className="dev-v">{detection.pageUrl}</span>
       </div>
       <div className="dev-row">
         <span className="dev-k">variants</span>
-        <span className="dev-v dev-mono">{detection.variants.map(variantLine).join('\n')}</span>
+        <span className="dev-v">{detection.variants.map(variantLine).join('\n')}</span>
       </div>
       <div className="dev-row">
         <span className="dev-k">id</span>
-        <span className="dev-v dev-mono">{detection.id}</span>
+        <span className="dev-v">{detection.id}</span>
       </div>
 
       <div className="dev-actions">
@@ -115,7 +126,7 @@ export function DebugPanel({ detection }: { detection: Detection }) {
       {probeResult && (
         <div className="dev-row">
           <span className="dev-k">probe</span>
-          <span className="dev-v dev-mono">
+          <span className="dev-v">
             {probeResult.error
               ? `error: ${probeResult.error}`
               : `HTTP ${probeResult.status} · ${probeResult.contentType || '(no content-type)'}`}

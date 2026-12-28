@@ -210,7 +210,7 @@ async function runJob(job: DownloadJob, controller: AbortController): Promise<vo
     const saved = await send({ type: 'SAVE_JOB_OUTPUT', url, filename: job.filename, jobId: job.jobId });
     if (!saved?.ok) throw new Error(saved?.error ?? 'download failed');
 
-    await report(job, 'done', { percent: 100 });
+    await report(job, 'done', { percent: 100, downloadId: saved.downloadId });
   } catch (e) {
     // Whatever was thrown, a job the user cancelled ends as "cancelled". (The
     // service worker deletes the job's files when it sees that.)

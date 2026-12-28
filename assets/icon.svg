@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- Coordinates sit on multiples of 8 so edges land on whole pixels at 16px. -->
+  <rect width="128" height="128" rx="28" fill="#f59e0b"/>
+  <g fill="#1c1403">
+    <path d="M40 16 L104 48 L40 80 Z"/>
+    <rect x="24" y="96" width="80" height="16" rx="4"/>
+  </g>
+</svg>

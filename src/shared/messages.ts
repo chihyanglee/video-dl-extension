@@ -1,4 +1,4 @@
-import type { DownloadJob, JobProgress, StreamId } from './types';
+import type { Detection, DownloadJob, JobProgress, StreamId } from './types';
 
 // The typed runtime-message channel. Every message is a member of `Message`;
 // send with `send()` and receive with `onMessage()` so both ends are checked.
@@ -6,14 +6,17 @@ import type { DownloadJob, JobProgress, StreamId } from './types';
 // `runtime.sendMessage` broadcasts to every extension context except the
 // sender, so a message needs no relaying: whoever cares listens for it.
 //
-// Detections are NOT pushed over this channel. The service worker writes them
-// to chrome.storage.session and readers watch that key (shared/storage.ts).
+// Detections and job records are NOT pushed over this channel. The service
+// worker writes them to chrome.storage.session and readers watch those keys
+// (shared/storage.ts).
 export type Message =
   // side panel -> service worker
   | { type: 'CLEAR_DETECTIONS'; tabId: number }
   | { type: 'RENAME_DETECTION'; tabId: number; id: StreamId; name: string }
   | { type: 'DISMISS_DETECTION'; tabId: number; id: StreamId }
-  | { type: 'START_DOWNLOAD'; job: DownloadJob }
+  // `detection` is the snapshot kept in the job's record.
+  | { type: 'START_DOWNLOAD'; job: DownloadJob; detection: Detection }
+  | { type: 'CLEAR_JOBS'; detectionId?: StreamId } // finished records only
   // side panel -> offscreen
   | { type: 'CANCEL_DOWNLOAD'; jobId: string }
   // service worker -> offscreen (acked with { ok: true } once the job is queued)
@@ -22,8 +25,8 @@ export type Message =
   // (a blob: URL of its OPFS file), then delete the job's files. Offscreen
   // documents have no chrome.downloads, and only the worker outlives the copy.
   | { type: 'SAVE_JOB_OUTPUT'; url: string; filename: string; jobId: string }
-  // offscreen -> side panel (shows it) + service worker (cleans up on terminal
-  // phases). The side panel sends the terminal one itself for a job whose
+  // offscreen -> service worker (records it; cleans up on terminal phases) +
+  // side panel (a sign of life: repeats a pending cancel). The side panel sends the terminal one itself for a job whose
   // offscreen document died.
   | { type: 'JOB_PROGRESS'; progress: JobProgress };
 
@@ -31,6 +34,7 @@ export type Message =
 export interface Reply {
   ok: boolean;
   error?: string;
+  downloadId?: number; // SAVE_JOB_OUTPUT: the chrome.downloads id
 }
 
 /** Send a message. Resolves with the reply, or undefined if nobody answered

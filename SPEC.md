@@ -138,6 +138,8 @@ Three execution contexts (MV3), each with a single responsibility:
 - **Dispatch**: on download request from side panel, install the job's `Referer`
   rule, create the offscreen document (if absent) and send it the **job spec**,
   resending until the document acknowledges it.
+- **Job records**: the SW is the only writer of `job:<detectionId>`
+  (`{ detection, progress }`), written like the detections.
 - **No heavy work and no in-memory state in the SW** — Chrome stops it after
   ~30 s idle even while a download runs. It only detects, stores, routes; the
   offscreen document owns the job queue and closes itself when the queue is
@@ -177,9 +179,10 @@ Pipeline per job:
 8. **Save**: `URL.createObjectURL(<OPFS out.mp4 File>)` → the SW calls
    `chrome.downloads.download({ url, filename })`, and deletes the job's
    directory once that download ends (link kept in `storage.session`).
-9. **Progress**: broadcast `{ jobId, phase, fetched, total, percent }`; the side
-   panel shows it, the SW only reacts to a terminal phase (rule cleanup; job
-   files too, unless the job succeeded).
+9. **Progress**: broadcast `{ jobId, phase, fetched, total, percent }`; the SW
+   records it in `job:<detectionId>` (`storage.session`), which the side panel
+   watches, and on a terminal phase cleans up (rule; job files too, unless the
+   job succeeded).
 10. **Cleanup**: on failure or cancel the SW deletes the job's directory; at
     browser startup and extension install/update it deletes all of them.
 
@@ -202,8 +205,10 @@ cross-origin-isolation (COOP/COEP) setup. CPU is light because we only remux.
     may reappear if the page re-requests its manifest.)
   - duration, est. size, quality **dropdown** (master variants), **Download** button.
   - Unsupported (live/DRM) rows greyed with reason badge, no download (still dismissable).
-- **Progress**: live progress bar per active job; persists while user browses
-  (side panel stays open).
+- **Progress**: live progress bar per active job. HLS/DASH jobs are read from
+  the SW's `job:*` records (each with a snapshot of its detection), so running
+  and finished ones survive closing the panel. Direct-file downloads run in the
+  panel and end with it.
 
 ### 2.4 Thumbnail / Preview detail
 - Chrome `<video>` cannot play `.m3u8` natively → **hls.js** drives an off-DOM
