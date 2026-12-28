@@ -32,10 +32,11 @@ Needs Node ≥ 22.12 (vitest 5). Load `dist/` as an unpacked extension at
   `shared/mpd.ts`), AES (`offscreen/decrypt.ts`), `offscreen/fetcher.ts`,
   `background/classify.ts`, `background/store.ts`, `background/jobs.ts`,
   `background/lifecycle.ts`,
-  `shared/jobState.ts`, `sidepanel/fetch.ts`, `sidepanel/format.ts`, and the
-  thumbnail cache. Add a `*.test.ts` beside the module. Prefer a unit test for
-  any change to parsing or crypto. `testing/fakeBrowser.ts` is the one
-  in-memory `chrome` + OPFS for tests; extend it rather than hand-writing mocks.
+  `shared/jobState.ts`, `sidepanel/fetch.ts`, `sidepanel/format.ts`,
+  `sidepanel/plan.ts`, and the thumbnail cache. Add a `*.test.ts` beside the
+  module. Prefer a unit test for any change to parsing or crypto.
+  `testing/fakeBrowser.ts` is the one in-memory `chrome` + OPFS for tests;
+  extend it rather than hand-writing mocks.
 - **End-to-end (`e2e/run.mjs`)** loads `dist/` into headless Chrome, serves
   generated fixtures from localhost, clicks through the real side panel, and
   checks each saved file with ffprobe. Run it for anything that touches
@@ -101,6 +102,9 @@ closes itself when its queue is empty.
 - `useJobs.ts` — download jobs: the stored records overlaid with the panel's
   own entries; start / cancel / clear; asks the service worker to check on jobs
   when the offscreen document is gone.
+- `plan.ts` — what a download is called (base name + extension) and the
+  `DownloadJob` for a detection and variant. The row and `useJobs.start` share
+  it, so the row shows exactly the name that gets saved.
 - `StreamRow.tsx` — one row; its text comes from `format.ts` (durations,
   sizes, job status, error messages). `Thumb.tsx` — poster frame + preview
   (hover, click or keyboard); `HoverPreview.tsx` — the mini-player.

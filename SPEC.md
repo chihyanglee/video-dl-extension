@@ -349,8 +349,12 @@ interface DownloadJob {
 ---
 
 ## 6. File Naming
-- Derive from page title, fallback hostname + timestamp.
-- Sanitize illegal filename chars; force `.mp4` extension.
+- Base name: the user's rename, else the page title. Illegal filename chars
+  (`\ / : * ? " < > |`) become `_`, whitespace is collapsed and trimmed, and the
+  result is cut at 120 characters. If that leaves nothing: the hostname of the
+  stream/file URL; `video` only when the URL has none.
+- Extension: a direct file keeps its own (else `.mp4`); HLS and DASH are `.mp4`.
+- The panel row shows exactly the name that will be saved (`sidepanel/plan.ts`).
 - Collisions: rely on `chrome.downloads` default uniquifier.
 
 ---

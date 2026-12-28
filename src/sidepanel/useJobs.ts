@@ -1,19 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { fileExt } from '../shared/file';
 import { onMessage, send } from '../shared/messages';
 import { overlayJobs } from '../shared/jobState';
-import { refererFor } from '../shared/request';
 import { detectionIdOfJobKey, jobKey } from '../shared/storage';
 import {
   isTerminal,
   type Detection,
-  type DownloadJob,
   type JobProgress,
   type JobRecord,
-  type JobSource,
   type StreamId,
   type Variant,
 } from '../shared/types';
+import { planJob } from './plan';
 
 // Downloads as the panel sees them. Every job runs in the offscreen document and
 // outlives this panel: we send START_DOWNLOAD and follow the records the service
@@ -31,10 +28,6 @@ export interface Job {
    * Downloads section can always render from this.
    */
   detection?: Detection;
-}
-
-function sanitizeFilename(name: string): string {
-  return (name || 'video').replace(/[\\/:*?"<>|]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 120);
 }
 
 /** The service worker's job records, by detection id, kept current. */
@@ -122,25 +115,8 @@ export function useJobs() {
     (det: Detection, variant: Variant | undefined) => {
       const jobId = crypto.randomUUID(); // also names the job's directory on disk
       const id = { jobId, detectionId: det.id };
-      const baseName = sanitizeFilename(det.customName ?? det.pageTitle);
       setLocal((prev) => ({ ...prev, [det.id]: { detection: det, progress: { ...id, phase: 'preparing' } } }));
-      let source: JobSource;
-      let { headers } = det;
-      let ext = 'mp4';
-      if (det.kind === 'file') {
-        source = { type: 'file', url: det.manifestUrl };
-        headers = { ...headers, referer: refererFor(det) }; // the page stands in for a missing one
-        ext = fileExt(det.manifestUrl) ?? ext;
-      } else if (det.kind === 'dash') {
-        source = { type: 'dash', mpdUrl: det.manifestUrl, videoRepId: variant?.repId ?? '' };
-      } else {
-        source = {
-          type: 'hls',
-          mediaPlaylistUrl: variant?.url ?? det.manifestUrl,
-          audioPlaylistUrl: variant?.audioUrl ?? det.audioUrl,
-        };
-      }
-      const job: DownloadJob = { ...id, source, headers, filename: `${baseName}.${ext}` };
+      const job = planJob(det, variant, jobId);
       void send({ type: 'START_DOWNLOAD', job, detection: det }).then(async (reply) => {
         if (reply?.ok) return;
         // With a record, the service worker has put the failure there (or the

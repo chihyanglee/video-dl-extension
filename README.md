@@ -166,6 +166,7 @@ video-dl-extension/
       ├─ usePendingClear.ts   # "clear list" with undo
       ├─ StreamRow.tsx        # row: name, quality, download, progress, errors
       ├─ format.ts            # row text: durations, sizes, job status, error messages
+      ├─ plan.ts              # saved file name + the job to send for a detection
       ├─ Thumb.tsx            # poster frame + preview on hover / click / keyboard
       ├─ HoverPreview.tsx     # the mini-player (hls.js / native)
       ├─ DebugPanel.tsx       # dev-mode inspector: probe + manifest viewer
