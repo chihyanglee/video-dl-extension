@@ -44,7 +44,8 @@ download button, never partly downloaded (one gap: §5).
   playlists sharing an `amplify_video/<id>` or `tweet_video/<id>` form one row:
   the video renditions are its qualities, and the audio rendition, once the page
   has requested it, is muxed in. Before a video rendition is seen the row can't
-  be downloaded, and says so. A master, when seen, replaces them.
+  be downloaded, and says so. A master, when seen, replaces them; the row keeps
+  its name and its place in the list.
 
 ### DASH (`.mpd`)
 - **Static, single-period** MPDs with `SegmentTemplate` addressing: `$Number$`

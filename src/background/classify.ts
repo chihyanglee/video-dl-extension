@@ -189,9 +189,14 @@ async function classifyGrouped(c: Candidate, gid: string, text: string): Promise
   if (isMaster(text)) {
     const master = await masterDetection(c, gid, text);
     if (!master) return;
-    await mutateDetections(c.tabId, (list) =>
-      list.some((d) => d.id === gid) ? list.map((d) => (d.id === gid ? master : d)) : [...list, master],
-    );
+    await mutateDetections(c.tabId, (list) => {
+      const cur = list.find((d) => d.id === gid);
+      if (!cur) return [...list, master];
+      // The same row, now described by its master: the user's name stays, and so
+      // does detectedAt (its place in the list, and what a pending clear hides).
+      const next = { ...master, customName: cur.customName, detectedAt: cur.detectedAt };
+      return list.map((d) => (d.id === gid ? next : d));
+    });
     return;
   }
 

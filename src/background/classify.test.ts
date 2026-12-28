@@ -12,6 +12,7 @@ let responses: Map<string, string | { status: number } | Error>;
 let requests: { url: string; init?: RequestInit; rules: chrome.declarativeNetRequest.Rule[] }[];
 
 beforeEach(() => {
+  vi.useRealTimers();
   browser = installFakeBrowser();
   browser.tabs.set(1, { title: 'A page' });
   responses = new Map();
@@ -271,13 +272,22 @@ describe('X/Twitter renditions', () => {
     expect(await rows()).toEqual(before);
   });
 
-  // Current behaviour, not necessarily wanted: the replacement is a new record.
-  it('drops a user-chosen name when the real master replaces the row', async () => {
+  it("keeps the user's name when a real master replaces the renditions", async () => {
     await see(X_360);
     const [row] = await rows();
     await patchDetection(1, row.id, { customName: 'mine' });
     await see(X_MASTER);
-    expect((await rows())[0].customName).toBeUndefined();
+    expect(await rows()).toMatchObject([{ manifestUrl: X_MASTER, customName: 'mine' }]);
+  });
+
+  // detectedAt orders the list, and with the id it is what a pending "clear list" hides.
+  it('keeps the time the row was first listed when a real master replaces the renditions', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000);
+    await see(X_360);
+    vi.setSystemTime(2_000);
+    await see(X_MASTER);
+    expect(await rows()).toMatchObject([{ manifestUrl: X_MASTER, detectedAt: 1_000 }]);
   });
 
   it('does not fetch again a rendition the group already holds', async () => {
