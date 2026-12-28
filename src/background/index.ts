@@ -54,9 +54,6 @@ const ok = (): Reply => ({ ok: true });
 
 onMessage((msg) => {
   switch (msg.type) {
-    case 'CLEAR_DETECTIONS':
-      return clearTab(msg.tabId).then(ok);
-
     case 'RENAME_DETECTION':
       return Promise.all([
         patchDetection(msg.tabId, msg.id, { customName: msg.name }),

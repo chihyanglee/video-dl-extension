@@ -63,7 +63,7 @@ export interface DownloadJob {
 
 export type JobPhase =
   | 'preparing' // sent to the service worker, not yet accepted by the offscreen document
-  | 'queued' // accepted by the offscreen document, waiting for its turn (side panel only)
+  | 'queued' // handed to the offscreen document, waiting for its turn
   | 'manifest'
   | 'key'
   | 'segments'

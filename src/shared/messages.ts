@@ -11,7 +11,6 @@ import type { Detection, DownloadJob, JobProgress, StreamId } from './types';
 // (shared/storage.ts).
 export type Message =
   // side panel -> service worker
-  | { type: 'CLEAR_DETECTIONS'; tabId: number }
   | { type: 'RENAME_DETECTION'; tabId: number; id: StreamId; name: string }
   | { type: 'DISMISS_DETECTION'; tabId: number; id: StreamId }
   // `detection` is the snapshot kept in the job's record.
