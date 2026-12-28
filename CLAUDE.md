@@ -188,8 +188,10 @@ real owner.
 - **Re-requesting a page's media has one implementation: `shared/request.ts`.**
   Policy, for every request (detection, jobs, thumbnails, preview, probe):
   cookies (`credentials: 'include'`); the captured `Authorization` wherever a
-  header can be set (not on a `<video>`); `Referer` = the captured one, else the
-  page (`refererFor`). A caller says only whose media (`PageAccess`: a
+  header can be set (not on a `<video>`), and only to the origin the page sent
+  it to (`authorizationOrigin`, recorded at capture): segments and keys on
+  another host never get the page's token; `Referer` = the captured one, else
+  the page (`refererFor`). A caller says only whose media (`PageAccess`: a
   detection, a candidate, a job's headers) and, for a rule, the `Scope`: `'url'`
   for one request, `'host'` for a player or a job. Use `pageFetch`,
   `hlsXhrSetup`, `withRefererRule` / `addRefererRule` + `removeRefererRule`.

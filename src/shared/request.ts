@@ -6,7 +6,8 @@ import type { CapturedHeaders } from './types';
 //
 // fetch() silently drops the forbidden Referer / Cookie / Origin / User-Agent
 // headers. Cookies ride on `credentials: 'include'`; Authorization is allowed
-// and sent wherever a header can be set (a <video> element can't); Referer —
+// and sent wherever a header can be set (a <video> element can't), but only to
+// the origin the page sent it to; Referer —
 // which hotlink-protected CDNs (e.g. phncdn) check, answering 403 without it —
 // has to be rewritten at the network layer with a declarativeNetRequest session
 // rule.
@@ -23,9 +24,18 @@ export type Scope = 'url' | 'host';
 export const refererFor = ({ headers, pageUrl }: PageAccess): string | undefined =>
   headers.referer || (pageUrl && /^https?:/i.test(pageUrl) ? pageUrl : undefined);
 
-/** The captured headers a script is allowed to set itself. */
-const authHeaders = ({ authorization }: CapturedHeaders): Record<string, string> =>
-  authorization ? { Authorization: authorization } : {};
+/** The captured headers a script is allowed to set itself, for a request to
+ *  `url`. Authorization goes back to the origin the page sent it to and nowhere
+ *  else: a stream's segments and keys are often on another host (a CDN), which
+ *  must not be handed the page's token. */
+function authHeaders({ authorization, authorizationOrigin }: CapturedHeaders, url: string): Record<string, string> {
+  if (!authorization || !authorizationOrigin) return {};
+  try {
+    return new URL(url).origin === authorizationOrigin ? { Authorization: authorization } : {};
+  } catch {
+    return {};
+  }
+}
 
 /** fetch() with the page's cookies and Authorization, on top of `init`. */
 export function pageFetch(
@@ -35,7 +45,7 @@ export function pageFetch(
 ): Promise<Response> {
   return fetch(url, {
     ...init,
-    headers: { ...init.headers, ...authHeaders(access.headers) },
+    headers: { ...init.headers, ...authHeaders(access.headers, url) },
     credentials: 'include',
   });
 }
@@ -44,9 +54,9 @@ export function pageFetch(
  *  hls.js then opens it and calls this again. */
 export const hlsXhrSetup =
   (access: PageAccess) =>
-  (xhr: XMLHttpRequest): void => {
+  (xhr: XMLHttpRequest, url: string): void => {
     xhr.withCredentials = true;
-    for (const [name, value] of Object.entries(authHeaders(access.headers))) {
+    for (const [name, value] of Object.entries(authHeaders(access.headers, url))) {
       xhr.setRequestHeader(name, value);
     }
   };

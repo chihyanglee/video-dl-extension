@@ -20,7 +20,11 @@ afterEach(() => vi.unstubAllGlobals());
 
 const URL_ = 'https://cdn.example/v/index.m3u8';
 const page = { headers: {}, pageUrl: 'https://page.example/watch' };
-const captured = { ...page, headers: { referer: 'https://player.example/', authorization: 'Bearer t' } };
+const captured = {
+  ...page,
+  headers: { referer: 'https://player.example/', authorization: 'Bearer t', authorizationOrigin: 'https://cdn.example' },
+};
+const ELSEWHERE = 'https://other.example/v/seg0.ts';
 
 const referers = () => browser.rules().map((r) => r.action.requestHeaders?.[0].value);
 
@@ -88,6 +92,16 @@ describe('pageFetch', () => {
       signal,
     });
   });
+
+  it('keeps Authorization from every origin but the one the page sent it to', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(''));
+    vi.stubGlobal('fetch', fetchMock);
+    const { authorizationOrigin: _, ...unbound } = captured.headers;
+    await pageFetch(ELSEWHERE, captured);
+    await pageFetch('http://cdn.example/v/index.m3u8', captured); // another scheme is another origin
+    await pageFetch(URL_, { ...captured, headers: unbound }); // captured before origins were recorded
+    for (const [, init] of fetchMock.mock.calls) expect(init).toEqual({ credentials: 'include', headers: {} });
+  });
 });
 
 describe('hlsXhrSetup', () => {
@@ -95,14 +109,21 @@ describe('hlsXhrSetup', () => {
 
   it('sends cookies and Authorization', () => {
     const x = xhr();
-    hlsXhrSetup(captured)(x as unknown as XMLHttpRequest);
+    hlsXhrSetup(captured)(x as unknown as XMLHttpRequest, URL_);
     expect(x.withCredentials).toBe(true);
     expect(x.setRequestHeader.mock.calls).toEqual([['Authorization', 'Bearer t']]);
   });
 
+  it('sends cookies but no Authorization to another origin', () => {
+    const x = xhr();
+    hlsXhrSetup(captured)(x as unknown as XMLHttpRequest, ELSEWHERE);
+    expect(x.withCredentials).toBe(true);
+    expect(x.setRequestHeader).not.toHaveBeenCalled();
+  });
+
   it('sets no header the page did not send', () => {
     const x = xhr();
-    hlsXhrSetup(page)(x as unknown as XMLHttpRequest);
+    hlsXhrSetup(page)(x as unknown as XMLHttpRequest, URL_);
     expect(x.setRequestHeader).not.toHaveBeenCalled();
   });
 });

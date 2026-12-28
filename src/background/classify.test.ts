@@ -373,7 +373,11 @@ describe('direct file', () => {
 // --- the manifest request --------------------------------------------------
 
 describe('manifest request', () => {
-  const headers = { referer: 'https://page.example/', authorization: 'Bearer t' };
+  const headers = {
+    referer: 'https://page.example/',
+    authorization: 'Bearer t',
+    authorizationOrigin: 'https://cdn.example',
+  };
 
   it("goes out like the page's: its Referer, Authorization and cookies", async () => {
     responses.set(LOW, media());
@@ -388,6 +392,18 @@ describe('manifest request', () => {
       { header: 'referer', operation: 'set', value: 'https://page.example/' },
     ]);
     expect(browser.rules()).toEqual([]);
+  });
+
+  it('keeps Authorization from a variant on another origin', async () => {
+    const elsewhere = 'https://other.example/720/index.m3u8';
+    responses.set(MASTER, ['#EXTM3U', '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720', elsewhere].join('\n'));
+    responses.set(elsewhere, media());
+    await classifyHls(candidate(MASTER, headers));
+
+    expect(requests.map((r) => [r.url, r.init?.headers])).toEqual([
+      [MASTER, { Authorization: 'Bearer t' }],
+      [elsewhere, {}],
+    ]);
   });
 
   it('removes the Referer rule when the request fails', async () => {

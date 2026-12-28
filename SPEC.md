@@ -129,11 +129,14 @@ Three execution contexts (MV3), each with a single responsibility:
   - URL path ends in `.m3u8` (with/without query), **or**
   - response `Content-Type` ∈ {`application/vnd.apple.mpegurl`, `application/x-mpegurl`, `audio/mpegurl`}.
 - **Header capture**: at detection, stash the page's `Referer`, `Origin`,
-  `User-Agent` and any `Authorization` alongside the detection.
+  `User-Agent` and any `Authorization` (with the origin it was sent to)
+  alongside the detection.
 - **Header replay** (`src/shared/request.ts`, the same for detection, jobs of
   every kind, thumbnails, preview and probe): cookies ride on
   `credentials: 'include'`; `Authorization` is sent wherever a header can be set
-  (`fetch`, and hls.js via `xhrSetup`; a `<video>` element can't); `Referer`,
+  (`fetch`, and hls.js via `xhrSetup`; a `<video>` element can't), but only to
+  the origin the page sent it to, so a stream's segments or keys on another
+  host (a CDN) are never handed the page's token; `Referer`,
   which `fetch` can't set, is the captured one, else the page URL, forced by a
   `declarativeNetRequest` session rule covering one URL (a single request) or
   the manifest's host (a player or a job). `Origin` and `User-Agent` are not

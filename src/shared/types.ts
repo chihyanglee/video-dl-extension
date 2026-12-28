@@ -8,6 +8,8 @@ export interface CapturedHeaders {
   origin?: string;
   userAgent?: string;
   authorization?: string;
+  /** The origin the page sent `authorization` to: the only one it is replayed to. */
+  authorizationOrigin?: string;
 }
 
 export interface Variant {
