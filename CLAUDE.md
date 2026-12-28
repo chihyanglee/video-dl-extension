@@ -275,13 +275,14 @@ real owner.
   `aria-label`.
 - Buttons are at least 24×24 px; no text under 11px.
 - **`e2e/run.mjs` finds things by these selectors** — keep them when reshaping
-  a row: `.row`; `input.name` (its `title` ends with the manifest URL);
-  `.phase[data-phase]` (the raw `JobPhase`, present only while a job runs);
-  `.saved`; `.err`; `button.dl` (the first one starts the download);
-  `.progress button` (cancel, one click); `.thumb img`; `.link-btn` (only
-  "Clear finished": the harness clicks every one); `header .banner button`
-  (Undo); and the `aria-label`s "Pause detection", "Resume detection" and
-  "Clear detected list".
+  a row. In the harness they are all in one block (`row()`, `inRow()` and the
+  panel actions after them), so a change to one is made there: `.row`;
+  `input.name` (its `title` ends with the manifest URL); `.phase[data-phase]`
+  (the raw `JobPhase`, present only while a job runs); `.saved`; `.err`;
+  `button.dl` (the first one starts the download); `.progress button` (cancel,
+  one click); `.thumb img`; `.link-btn` (only "Clear finished": the harness
+  clicks every one); `header .banner button` (Undo); and the `aria-label`s
+  "Pause detection", "Resume detection" and "Clear detected list".
 
 ## Scope discipline
 

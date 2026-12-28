@@ -41,6 +41,11 @@ const CHROME =
 
 const SLOW_MS = 2_500; // see the /slow/ route
 
+// --- storage keys: these mirror src/shared/storage.ts ----------------------
+const DETECTIONS_PREFIX = 'detections:'; // + tab id (session)
+const JOB_PREFIX = 'job:'; // + detection id (session)
+const PAUSE_KEY = 'detectPaused'; // (local)
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Poll from Node. (Puppeteer's waitForFunction polls on requestAnimationFrame,
@@ -317,33 +322,39 @@ try {
   await panel.emulateFocusedPage(true);
   await panel.goto(`chrome-extension://${id}/src/sidepanel/index.html`);
 
-  // --- panel helpers: a row is addressed by the end of its manifest URL ---
+  // --- panel: every selector and aria-label the harness uses is in this block --
+  // A row is addressed by the end of its manifest URL.
+  const ROW = '.row';
+  const NAME = 'input.name'; // its title ends with the manifest URL
+  const DOWNLOAD = 'button.dl';
   const row = (urlPath) =>
     panel.$$eval(
-      '.row',
-      (rows, urlPath) => {
-        const el = rows.find((r) => r.querySelector('input.name')?.title.endsWith(urlPath));
+      ROW,
+      (rows, urlPath, NAME, DOWNLOAD) => {
+        const el = rows.find((r) => r.querySelector(NAME)?.title.endsWith(urlPath));
         return (
           el && {
-            name: el.querySelector('input.name').value,
+            name: el.querySelector(NAME).value,
             phase: el.querySelector('.phase')?.dataset.phase ?? null, // set while a job is running
             saved: !!el.querySelector('.saved'),
             error: el.querySelector('.err')?.textContent ?? null,
-            canDownload: !!el.querySelector('button.dl'),
+            canDownload: !!el.querySelector(DOWNLOAD),
             hasThumbnail: !!el.querySelector('.thumb img'),
           }
         );
       },
       urlPath,
+      NAME,
+      DOWNLOAD,
     );
   const inRow = (urlPath, action, arg) =>
     panel.$$eval(
-      '.row',
-      (rows, urlPath, action, arg) => {
-        const el = rows.find((r) => r.querySelector('input.name')?.title.endsWith(urlPath));
+      ROW,
+      (rows, urlPath, action, arg, NAME) => {
+        const el = rows.find((r) => r.querySelector(NAME)?.title.endsWith(urlPath));
         if (action === 'rename') {
           // React-controlled input: set through the native setter, then blur to commit.
-          const input = el.querySelector('input.name');
+          const input = el.querySelector(NAME);
           Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, arg);
           input.dispatchEvent(new Event('input', { bubbles: true }));
           input.focus();
@@ -355,7 +366,27 @@ try {
       urlPath,
       action,
       arg,
+      NAME,
     );
+  const startDownload = (urlPath) => inRow(urlPath, DOWNLOAD);
+  const cancelJob = (urlPath) => inRow(urlPath, '.progress button');
+  const renameRow = (urlPath, name) => inRow(urlPath, 'rename', name);
+  const rowCount = () => panel.$$eval(ROW, (els) => els.length);
+  const rowTexts = () => panel.$$eval(ROW, (els) => els.map((el) => el.innerText.replace(/\s+/g, ' ')));
+  const click = (selector) => panel.$eval(selector, (b) => b.click());
+  const pauseDetection = () => click('button[aria-label="Pause detection"]');
+  const resumeDetection = () => click('button[aria-label="Resume detection"]');
+  const clearList = () => click('button[aria-label="Clear detected list"]');
+  const undoClear = () => click('header .banner button');
+  const clearFinished = () => panel.$$eval('.link-btn', (bs) => bs.forEach((b) => b.click()));
+
+  /** The active tab's stored detections. */
+  const storedDetections = () =>
+    panel.evaluate(async (prefix) => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const key = `${prefix}${tab.id}`;
+      return (await chrome.storage.session.get(key))[key] ?? [];
+    }, DETECTIONS_PREFIX);
 
   const open = async (name, urls) => {
     const query = urls.map((u) => `&u=${encodeURIComponent(u)}`).join('');
@@ -363,7 +394,7 @@ try {
     await site.bringToFront(); // tabs.onActivated → the panel switches to this tab
     await until(`${urls.length} detection row(s) for this page`, 20_000, async () => {
       const rows = await Promise.all(urls.map(row));
-      const count = await panel.$$eval('.row', (els) => els.length);
+      const count = await rowCount();
       return count === urls.length && rows.every((r) => r?.canDownload && r.name === `e2e-${name}`);
     });
   };
@@ -436,7 +467,7 @@ try {
     return `${(fs.statSync(file).size / 1e6).toFixed(1)} MB, ${got.video} video + ${got.audio} audio packets`;
   };
   const download = async (urlPath, ...rest) => {
-    await inRow(urlPath, 'button.dl');
+    await startDownload(urlPath);
     return finished(urlPath, ...rest);
   };
   /** The row's job ended without saving: cancelled (or never started). */
@@ -447,13 +478,9 @@ try {
     await open(name, [c.url]);
     await until('a thumbnail', 30_000, async () => (await row(c.url)).hasThumbnail);
     if (c.renameTo) {
-      await inRow(c.url, 'rename', c.renameTo);
+      await renameRow(c.url, c.renameTo);
       // The name round-trips through the service worker's store.
-      await until('the rename to be stored', 5_000, async () => {
-        const { tabId } = await panel.evaluate(async () => ({ tabId: (await chrome.tabs.query({ active: true, currentWindow: true }))[0].id }));
-        const stored = await panel.evaluate((key) => chrome.storage.session.get(key).then((r) => r[key]), `detections:${tabId}`);
-        return stored?.[0]?.customName === c.renameTo;
-      });
+      await until('the rename to be stored', 5_000, async () => (await storedDetections())[0]?.customName === c.renameTo);
     }
     const summary = await download(c.url, `${c.renameTo ?? `e2e-${name}`}.mp4`, expected[c.expected ?? 'default']);
     await offscreenClosed();
@@ -464,8 +491,8 @@ try {
   // Pausing detection has to hold across a service-worker restart: the request
   // that wakes the worker must not be detected before the flag is read back.
   const pausedScenario = async (name, c) => {
-    const isPaused = () => panel.evaluate(() => chrome.storage.local.get('detectPaused').then((r) => !!r.detectPaused));
-    await panel.$eval('button[aria-label="Pause detection"]', (b) => b.click());
+    const isPaused = () => panel.evaluate((key) => chrome.storage.local.get(key).then((r) => !!r[key]), PAUSE_KEY);
+    await pauseDetection();
     await until('detection to be paused', 5_000, isPaused);
     // The media request is the first thing the restarted worker sees.
     await site.goto(`${origin}/page.html?case=${name}`);
@@ -474,8 +501,8 @@ try {
     const fetched = await site.evaluate((u) => fetch(u).then((r) => r.ok), c.url);
     if (!fetched) throw new Error('the page could not fetch the playlist');
     await sleep(3_000);
-    const rows = await panel.$$eval('.row', (els) => els.length);
-    await panel.$eval('button[aria-label="Resume detection"]', (b) => b.click());
+    const rows = await rowCount();
+    await resumeDetection();
     await until('detection to resume', 5_000, async () => !(await isPaused()));
     if (rows) throw new Error(`${rows} stream(s) detected while detection was paused`);
     return `nothing detected while paused; then ${await scenario(name, c)}`;
@@ -487,15 +514,15 @@ try {
   const bigScenario = async (name, c) => {
     const small = '/hls-ts/master.m3u8';
     await open(name, [c.url, small]);
-    await inRow(small, 'rename', 'e2e-queued');
-    await inRow(c.url, 'button.dl');
-    await inRow(small, 'button.dl');
+    await renameRow(small, 'e2e-queued');
+    await startDownload(c.url);
+    await startDownload(small);
     await until('the big job to reach remux', 10 * 60_000, async () => {
       const r = await row(c.url);
       if (r.error || r.saved) throw new Error(`the big job ended before its remux: ${JSON.stringify(r)}`);
       return r.phase?.startsWith('remux');
     });
-    await inRow(c.url, '.progress button'); // cancel
+    await cancelJob(c.url);
     await until('the big job to show as cancelled', 30_000, async () => idle(await row(c.url)));
     const queued = await until('the queued job to finish', 60_000, async () => {
       const r = await row(small);
@@ -525,9 +552,9 @@ try {
   const brokenScenario = async (name, c) => {
     const good = '/slow/hls-ts/master.m3u8';
     await open(name, [c.url, good]);
-    await inRow(good, 'rename', 'e2e-after-broken');
-    await inRow(c.url, 'button.dl');
-    await inRow(good, 'button.dl');
+    await renameRow(good, 'e2e-after-broken');
+    await startDownload(c.url);
+    await startDownload(good);
     await until('the broken job to fail', 30_000, async () => (await row(c.url)).error);
     const summary = await finished(good, 'e2e-after-broken.mp4', expected.default);
     const after = await row(c.url);
@@ -541,8 +568,8 @@ try {
   // to hear it. The job must still end up cancelled, not downloaded.
   const cancelEarlyScenario = async (name, c) => {
     await open(name, [c.url]);
-    await inRow(c.url, 'button.dl');
-    await inRow(c.url, '.progress button');
+    await startDownload(c.url);
+    await cancelJob(c.url);
     const end = await until('the job to end', 30_000, async () => {
       const r = await row(c.url);
       return r.phase ? null : r;
@@ -560,7 +587,7 @@ try {
   // panel has to notice and fail the job, and a new download has to work.
   const crashScenario = async (name, c) => {
     await open(name, [c.url]);
-    await inRow(c.url, 'button.dl');
+    await startDownload(c.url);
     // "manifest" lasts until the first (slow) segments land.
     await until('the job to be fetching', 30_000, async () => (await row(c.url)).phase?.startsWith('manifest'));
     const doc = browser.targets().find((t) => t.url().endsWith('/offscreen.html'));
@@ -606,19 +633,19 @@ try {
 
     await open(name, [c.url]);
     await until('a thumbnail', 30_000, async () => (await row(c.url)).hasThumbnail);
-    await inRow(c.url, 'button.dl');
+    await startDownload(c.url);
     await running();
     await site.goto(`${origin}/page.html?case=elsewhere`); // clears the tab's detections
     await panel.reload();
     await listedRunning();
-    await inRow(c.url, '.progress button'); // cancel
+    await cancelJob(c.url);
     await until('the job to show as cancelled', 30_000, async () => idle(await row(c.url)));
     await offscreenClosed();
     await noRefererRules();
     if (fs.existsSync(path.join(DOWNLOADS, `e2e-${name}.mp4`))) throw new Error('the cancelled job still saved a file');
 
     // Again: reopened mid-job, then closed until the job is over.
-    await inRow(c.url, 'button.dl');
+    await startDownload(c.url);
     await running();
     await panel.reload();
     await listedRunning();
@@ -633,10 +660,10 @@ try {
     await panel.reload();
     await saved();
     // The record remembers which download it became ("Show in folder").
-    const downloadId = await panel.evaluate(async () => {
+    const downloadId = await panel.evaluate(async (prefix) => {
       const all = await chrome.storage.session.get(null);
-      return Object.entries(all).find(([k]) => k.startsWith('job:'))?.[1].progress.downloadId;
-    });
+      return Object.entries(all).find(([k]) => k.startsWith(prefix))?.[1].progress.downloadId;
+    }, JOB_PREFIX);
     if (typeof downloadId !== 'number') throw new Error(`no downloadId in the job's record: ${downloadId}`);
     return `cancelled from a reopened panel; finished with the panel closed: ${summary}`;
   };
@@ -646,7 +673,7 @@ try {
   const filePanelCloseScenario = async (name, c) => {
     const panelUrl = panel.url();
     await open(name, [c.url]);
-    await inRow(c.url, 'button.dl');
+    await startDownload(c.url);
     await until('the file to be half-way', 30_000, async () => held.length && (await row(c.url)).phase === 'saving');
     await panel.goto('about:blank');
     await sleep(1_000);
@@ -666,25 +693,18 @@ try {
   // "Clear list" only hides rows until its undo window (5 s) closes: Undo
   // brings them back for good, and without it they are dismissed for real.
   const clearUndoScenario = async (name, c) => {
-    const click = (selector) => panel.$eval(selector, (b) => b.click());
-    const clear = 'button[aria-label="Clear detected list"]';
-    const stored = () =>
-      panel.evaluate(async () => {
-        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        const key = `detections:${tab.id}`;
-        return ((await chrome.storage.session.get(key))[key] ?? []).length;
-      });
+    const stored = async () => (await storedDetections()).length;
 
     await open(name, [c.url]);
-    await click(clear);
+    await clearList();
     await until('the row to be hidden', 5_000, async () => !(await row(c.url)));
     if (!(await stored())) throw new Error('the detection was dismissed before the undo window closed');
-    await click('header .banner button'); // Undo
+    await undoClear();
     await until('the row to come back', 5_000, () => row(c.url));
     await sleep(6_000); // past the window: an undone clear must not be committed
     if (!(await row(c.url)) || !(await stored())) throw new Error('the clear was committed although it was undone');
 
-    await click(clear);
+    await clearList();
     await until('the clear to be committed', 10_000, async () => !(await stored()));
     if (await row(c.url)) throw new Error('the row is back after its clear was committed');
     await noRefererRules();
@@ -711,21 +731,21 @@ try {
       const summary = await (SCENARIOS[c.scenario] ?? scenario)(name, c);
       result = `ok    ${summary}, ${((Date.now() - started) / 1000).toFixed(1)}s`;
       // Forget finished jobs so the next case starts from an empty panel.
-      await panel.$$eval('.link-btn', (bs) => bs.forEach((b) => b.click()));
+      await clearFinished();
     } catch (e) {
       failed = true;
       releaseHeld();
-      const rows = await panel.$$eval('.row', (els) => els.map((el) => el.innerText.replace(/\s+/g, ' '))).catch(() => []);
+      const rows = await rowTexts().catch(() => []);
       result = `FAIL  ${e.message}\n          panel rows: ${JSON.stringify(rows)}`;
       await panel.reload().catch(() => void 0);
       // Whatever the failed case left behind must not fail the next one.
       await panel
-        .evaluate(async () => {
+        .evaluate(async (prefix) => {
           const left = await chrome.declarativeNetRequest.getSessionRules();
           await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: left.map((r) => r.id) });
           const stored = Object.keys(await chrome.storage.session.get(null));
-          await chrome.storage.session.remove(stored.filter((k) => k.startsWith('job:')));
-        })
+          await chrome.storage.session.remove(stored.filter((k) => k.startsWith(prefix)));
+        }, JOB_PREFIX)
         .catch(() => void 0);
     }
     console.log(`${name.padEnd(12)} ${result}`);
