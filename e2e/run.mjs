@@ -249,6 +249,7 @@ const CASES = {
   broken: { url: '/slow/hls-broken/index.m3u8', scenario: 'broken' },
   'cancel-early': { url: '/hls-ts/master.m3u8', scenario: 'cancelEarly' },
   crash: { url: '/slow/hls-ts/master.m3u8', scenario: 'crash' },
+  'sw-stop': { url: '/slow/hls-ts/master.m3u8', scenario: 'swStop' },
   // A stream no other case loads, so its thumbnail can't come from the cache.
   'panel-close': { url: '/slow/hls-fmp4/master.m3u8', scenario: 'panelClose' },
   // Likewise its own stream; two tracks fetched in turn, so there is time to act.
@@ -298,10 +299,22 @@ let failed = false;
 try {
   const { id } = await browser.installExtension(DIST);
 
+  const isOurWorker = (t) => t.type() === 'service_worker' && t.url().startsWith(`chrome-extension://${id}/`);
+  // Puppeteer starts every new target paused, and now and then never lets a
+  // restarted service worker go. Such a worker runs nothing: no event or message
+  // reaches it, and a job's record stops changing. Letting go of a running one
+  // does nothing.
+  const release = async (target) => {
+    const session = await target.createCDPSession();
+    await session.send('Runtime.runIfWaitingForDebugger');
+    await session.detach();
+  };
+
   // Surface extension-side errors (service worker, offscreen doc) in the log.
   const watch = async (target) => {
     if (!target.url().startsWith(`chrome-extension://${id}/`)) return;
     const isWorker = target.type() === 'service_worker';
+    if (isWorker) await release(target).catch(() => void 0);
     const what = isWorker ? 'sw' : path.basename(target.url());
     const source = isWorker ? await target.worker() : await target.asPage().catch(() => null);
     source?.on('console', (m) => {
@@ -310,6 +323,14 @@ try {
   };
   browser.on('targetcreated', (t) => void watch(t).catch(() => void 0));
   for (const t of browser.targets()) void watch(t).catch(() => void 0);
+  // Requests made before the worker has its listeners are never detected.
+  await until('the service worker to be listening', 15_000, async () => {
+    const target = browser.targets().find(isOurWorker);
+    if (!target) return false;
+    await release(target).catch(() => void 0);
+    const worker = await target.worker();
+    return worker.evaluate(() => chrome.webRequest.onHeadersReceived.hasListeners()).catch(() => false);
+  });
 
   // The side panel is an ordinary extension page; opened as a tab it behaves
   // the same and follows whichever tab is active.
@@ -413,7 +434,7 @@ try {
     const instance = () =>
       panel.evaluate(() => chrome.runtime.getContexts({ contextTypes: ['BACKGROUND'] }).then((c) => c[0]?.contextId ?? null));
     const before = await instance();
-    const target = browser.targets().find((t) => t.type() === 'service_worker' && t.url().startsWith(`chrome-extension://${id}/`));
+    const target = browser.targets().find(isOurWorker);
     if (target) await (await target.worker()).close();
     await until('the service worker to stop', 5_000, async () => before === null || (await instance()) !== before);
   };
@@ -544,6 +565,22 @@ try {
     await offscreenClosed();
     await noRefererRules();
     return `${summary} (after: cancel mid-remux, queued job ok, service worker stopped mid-download)`;
+  };
+
+  // The service worker is stopped while a job runs, as Chrome does to an idle
+  // one. The job is in the offscreen document; the worker has to come back to
+  // record its progress and to save the file.
+  const swStopScenario = async (name, c) => {
+    await open(name, [c.url]);
+    // "manifest" lasts until the first (slow) segments land.
+    const stopped = until('the job to be fetching', 30_000, async () => (await row(c.url))?.phase?.startsWith('manifest'))
+      .then(stopServiceWorker)
+      .then(() => true, () => false);
+    const summary = await download(c.url, `e2e-${name}.mp4`, expected.default);
+    if (!(await stopped)) throw new Error('could not stop the service worker mid-download');
+    await offscreenClosed();
+    await noRefererRules();
+    return `service worker stopped mid-download; ${summary}`;
   };
 
   // One segment 404s while the job's other fetches are still in flight and a
@@ -716,6 +753,7 @@ try {
     clearUndo: clearUndoScenario,
     paused: pausedScenario,
     big: bigScenario,
+    swStop: swStopScenario,
     broken: brokenScenario,
     cancelEarly: cancelEarlyScenario,
     crash: crashScenario,

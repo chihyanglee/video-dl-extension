@@ -270,6 +270,7 @@ Chrome (`CHROME_PATH` overrides the lookup) and `ffmpeg` + `ffprobe` on PATH.
 | `broken` | a segment 404s mid-job: the error sticks and the queued job still runs |
 | `cancel-early` | cancelling before the offscreen document exists |
 | `crash` | the offscreen document dies mid-job: the panel reports it, a retry works |
+| `sw-stop` | the service worker is stopped mid-job: the job still ends right |
 | `panel-close` | the panel goes away mid-thumbnail without leaving a `Referer` rule |
 | `reopen` | the panel is reopened mid-job, on another page: the job is listed, can be cancelled, and ends right with the panel closed |
 | `clear-undo` | "clear list" hides rows until its undo window closes: undo keeps them, expiry dismisses them |

@@ -44,16 +44,18 @@ Needs Node ≥ 22.12 (vitest 5). Load `dist/` as an unpacked extension at
   `hls-ts`, `hls-aes` (rotating keys), `hls-fmp4` (demuxed audio + rename),
   `dash`, `file`, `hotlink-hls` / `hotlink-file` (403 without the page's
   Referer), `file-panel-close` (a direct file lands although the panel is
-  closed mid-download), `paused` (pause survives a service-worker restart), `broken` (a
-  segment 404s mid-job, with a job queued behind), `cancel-early` (cancel before
-  the offscreen document exists), `crash` (the offscreen document dies mid-job),
-  `panel-close` (the panel goes away mid-thumbnail), `reopen` (the panel is
-  reopened mid-job, on another page: the job is listed, cancellable, and ends
-  right with the panel closed), `clear-undo` ("clear list" hides rows until
-  its undo window closes). Cases check that the
-  offscreen document closed and that no Referer rule or job file is left
-  behind. It needs
-  Chrome and `ffmpeg` + `ffprobe` on PATH.
+  closed mid-download), `paused` (pause survives a service-worker restart),
+  `broken` (a segment 404s mid-job, with a job queued behind), `cancel-early`
+  (cancel before the offscreen document exists), `crash` (the offscreen document
+  dies mid-job), `sw-stop` (the service worker is stopped mid-job), `panel-close`
+  (the panel goes away mid-thumbnail), `reopen` (the panel is reopened mid-job,
+  on another page: the job is listed, cancellable, and ends right with the panel
+  closed), `clear-undo` ("clear list" hides rows until its undo window closes).
+  Cases check that the offscreen document closed and that no Referer rule or job
+  file is left behind. It needs Chrome and `ffmpeg` + `ffprobe` on PATH.
+  Puppeteer starts every new target paused and sometimes never lets a restarted
+  service worker go; the harness does it itself (`release`), or a job's record
+  would now and then stop changing.
 - A fix for a race or lifecycle bug gets an E2E case that fails without it (the
   `/slow/` fixture route holds segments back so a test can act mid-job).
 - `E2E_BIG=1 E2E_WORK=<dir on a real disk> pnpm e2e big` adds a 2.2 GB stream
