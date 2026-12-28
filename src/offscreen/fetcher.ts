@@ -1,5 +1,5 @@
 import type { SegmentRef } from '../shared/m3u8';
-import { authHeaders } from '../shared/request';
+import { pageFetch } from '../shared/request';
 import type { CapturedHeaders } from '../shared/types';
 
 const MAX_RETRIES = 3;
@@ -16,7 +16,7 @@ export async function fetchBytes(
   headers: CapturedHeaders,
   signal: AbortSignal,
 ): Promise<Uint8Array> {
-  const requestHeaders = authHeaders(headers);
+  const requestHeaders: Record<string, string> = {};
   // CMAF single-file segments: request just this sub-range of the .m4s.
   if (byteRange) {
     requestHeaders['Range'] = `bytes=${byteRange.offset}-${byteRange.offset + byteRange.length - 1}`;
@@ -25,7 +25,7 @@ export async function fetchBytes(
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     signal.throwIfAborted();
     try {
-      const res = await fetch(url, { headers: requestHeaders, credentials: 'include', signal });
+      const res = await pageFetch(url, { headers }, { headers: requestHeaders, signal });
       if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
       const bytes = new Uint8Array(await res.arrayBuffer());
       // A Range request should yield 206. A server that ignores Range answers

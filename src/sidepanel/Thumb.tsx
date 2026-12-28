@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import { refererFor } from '../shared/request';
 import type { Detection } from '../shared/types';
 import { HoverPreview } from './HoverPreview';
 import { Icon } from './icons';
@@ -70,7 +69,7 @@ export function Thumb({ detection, previewUrl }: Props) {
         </span>
       )}
       {playing && (
-        <HoverPreview url={previewUrl} native={detection.kind === 'file'} referer={refererFor(detection)} />
+        <HoverPreview url={previewUrl} native={detection.kind === 'file'} detection={detection} />
       )}
       {canPreview && !playing && (
         <span className="thumb-badge">

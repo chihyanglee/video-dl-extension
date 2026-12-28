@@ -1,7 +1,7 @@
 import { hashId } from '../shared/hash';
 import { removeJobFiles } from '../shared/jobFiles';
 import { send } from '../shared/messages';
-import { addRefererRule, hostFilter, removeRefererRule } from '../shared/request';
+import { addRefererRule, removeRefererRule } from '../shared/request';
 import { savingKey } from '../shared/storage';
 import { isTerminal, type Detection, type DownloadJob, type JobPhase, type JobProgress } from '../shared/types';
 import { createJob, failIfDead, getJobs, markQueued, recordProgress } from './jobs';
@@ -41,10 +41,7 @@ async function dispatch(job: DownloadJob): Promise<void> {
   const { source } = job;
   const url =
     source.type === 'hls' ? source.mediaPlaylistUrl : source.type === 'dash' ? source.mpdUrl : source.url;
-  const { referer } = job.headers;
-  if (referer) {
-    await addRefererRule(hostFilter(url), referer, jobRuleId(job.jobId));
-  }
+  await addRefererRule(url, 'host', { headers: job.headers }, jobRuleId(job.jobId));
 
   // The offscreen document closes itself once its queue drains, and after
   // createDocument() resolves its listener still isn't up for a moment. Both

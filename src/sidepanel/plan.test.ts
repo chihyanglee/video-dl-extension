@@ -83,6 +83,15 @@ describe('planJob', () => {
       { source: { type: 'dash', mpdUrl: 'https://cdn.example/m.mpd', videoRepId: 'v1' } },
     ],
     [
+      'HLS: the captured Referer and Authorization',
+      { kind: 'media', headers: { referer: 'https://player.example/', authorization: 'Bearer t' } },
+      undefined,
+      {
+        source: { type: 'hls', mediaPlaylistUrl: 'https://cdn.example/v/index.m3u8' },
+        headers: { referer: 'https://player.example/', authorization: 'Bearer t' },
+      },
+    ],
+    [
       'file: the captured Referer',
       { kind: 'file', manifestUrl: 'https://cdn.example/c.webm', headers: { referer: 'https://player.example/' } },
       undefined,
@@ -105,7 +114,7 @@ describe('planJob', () => {
     expect(planJob(det(extra), chosen, 'j')).toEqual({
       jobId: 'j',
       detectionId: 'd',
-      headers: {},
+      headers: { referer: 'https://site.example/watch' }, // the page stands in
       filename: 'A page.mp4',
       ...expected,
     });

@@ -44,8 +44,8 @@ Phase 1 (HLS) is implemented. Phase 2 adds two source types:
   `jobs/<jobId>/file.<ext>` on disk (any size), then the same save hand-off.
   Not `chrome.downloads` on the URL itself: hotlink-protected CDNs require the
   page's `Referer`, and no `declarativeNetRequest` rule applies to the download
-  manager's requests. The job's `Referer` is the captured one, else the page
-  URL. Phases: `preparing` → `queued` → `saving` (the whole download) → `done`
+  manager's requests. `Referer` and `Authorization` as for every request
+  (§2.1). Phases: `preparing` → `queued` → `saving` (the whole download) → `done`
   / `error` / `cancelled`; progress is the percent of `Content-Length`, or the
   bytes received when it is unknown. Size shown on the row from
   `Content-Length` (or the total in `Content-Range`).
@@ -128,9 +128,16 @@ Three execution contexts (MV3), each with a single responsibility:
   `onHeadersReceived` to read response `Content-Type`. Match HLS by:
   - URL path ends in `.m3u8` (with/without query), **or**
   - response `Content-Type` ∈ {`application/vnd.apple.mpegurl`, `application/x-mpegurl`, `audio/mpegurl`}.
-- **Header capture**: at detection, stash the request headers needed for later
-  download (`Referer`, `Origin`, `User-Agent`, `Cookie` via `chrome.cookies` API,
-  and any `Authorization`). Store alongside the detection.
+- **Header capture**: at detection, stash the page's `Referer`, `Origin`,
+  `User-Agent` and any `Authorization` alongside the detection.
+- **Header replay** (`src/shared/request.ts`, the same for detection, jobs of
+  every kind, thumbnails, preview and probe): cookies ride on
+  `credentials: 'include'`; `Authorization` is sent wherever a header can be set
+  (`fetch`, and hls.js via `xhrSetup`; a `<video>` element can't); `Referer`,
+  which `fetch` can't set, is the captured one, else the page URL, forced by a
+  `declarativeNetRequest` session rule covering one URL (a single request) or
+  the manifest's host (a player or a job). `Origin` and `User-Agent` are not
+  replayed.
 - **State**: detections keyed by `tabId` in `chrome.storage.session` (survives SW
   restart; cleared on tab close / navigation). Each detection has a stable id
   (hash of manifest URL). The SW is the **only writer**, and every write is one
@@ -139,7 +146,7 @@ Three execution contexts (MV3), each with a single responsibility:
 - **Badge**: per-tab count of supported detections, derived from that same
   storage change.
 - **Dispatch**: on download request from side panel, install the job's `Referer`
-  rule, create the offscreen document (if absent) and send it the **job spec**,
+  rule (the job spec's headers already hold the effective `Referer`), create the offscreen document (if absent) and send it the **job spec**,
   resending until the document acknowledges it.
 - **Job records**: the SW is the only writer of `job:<detectionId>`
   (`{ detection, progress }`), written like the detections.
@@ -156,7 +163,7 @@ idle limit) and lacks DOM/stable Workers.
 A direct file (§1b) is only step 6's kind of write (one response, into
 `jobs/<jobId>/file.<ext>`) followed by step 8. Pipeline per HLS job:
 1. **Fetch master/media playlist** (privileged extension fetch → bypasses page
-   CORS; replays captured headers).
+   CORS; replays `Authorization`, and the job's rule sets `Referer`, §2.1).
 2. If master → already resolved to chosen variant URL by side panel; fetch that
    media playlist.
 3. **Parse media playlist**: segment URIs, `#EXT-X-MAP` (init segment for fMP4),
@@ -166,7 +173,7 @@ A direct file (§1b) is only step 6's kind of write (one response, into
    fetcher issues `Range` requests for ranged segments.
 4. **Guard**: no `#EXT-X-ENDLIST` → abort as "live, unsupported".
    `METHOD=SAMPLE-AES` or unknown → abort "DRM, unsupported".
-5. **Fetch AES keys** (if `METHOD=AES-128`) from the key URIs (with headers).
+5. **Fetch AES keys** (if `METHOD=AES-128`) from the key URIs (same headers).
    Keys can rotate mid-playlist: each segment is decrypted with the
    `#EXT-X-KEY` in effect for it, and each distinct key is fetched once. An
    `#EXT-X-MAP` declared after a key is encrypted with that key too.
@@ -215,7 +222,8 @@ cross-origin-isolation (COOP/COEP) setup. CPU is light because we only remux.
 
 ### 2.4 Thumbnail / Preview detail
 - Chrome `<video>` cannot play `.m3u8` natively → **hls.js** drives an off-DOM
-  `<video>` fed via MSE.
+  `<video>` fed via MSE. Its requests, like every thumbnail and preview request,
+  replay the page's headers (§2.1).
 - Because hls.js appends segments through MSE `appendBuffer`, captured frames are
   **same-origin → canvas not tainted** → `toDataURL()` works (the naive
   `<video src=segment>` approach would taint and throw).
@@ -225,7 +233,8 @@ cross-origin-isolation (COOP/COEP) setup. CPU is light because we only remux.
   (no Referer) or taint the canvas (no CORS headers). So the thumbnail fetches the
   first 16 MiB via `fetchBlob` (host_permissions bypass CORS, DNR sets Referer) and
   plays from a same-origin `blob:` URL. The hover preview instead installs a
-  lifetime-scoped Referer DNR rule and streams directly (playback needs no CORS, so
+  lifetime-scoped Referer DNR rule and streams directly (no `Authorization`: a
+  `<video>` can't send it; playback needs no CORS, so
   no full download).
 - **DASH** has no dash.js, but still gets a thumbnail via **manual MSE**: parse the
   MPD, pick the smallest video Representation (fastest to fetch), fetch its init +

@@ -1,25 +1,55 @@
-import type { CapturedHeaders, Detection } from './types';
+import type { CapturedHeaders } from './types';
 
-// How extension contexts re-request a page's media.
+// How extension contexts re-request a page's media "the way the page did". The
+// whole policy is here; a caller only says whose media it is and, for a rule,
+// whether it covers one URL or the host.
 //
 // fetch() silently drops the forbidden Referer / Cookie / Origin / User-Agent
 // headers. Cookies ride on `credentials: 'include'`; Authorization is allowed
-// and comes from `authHeaders`; Referer — which hotlink-protected CDNs (e.g.
-// phncdn) check, answering 403 without it — has to be rewritten at the network
-// layer with a declarativeNetRequest session rule.
+// and sent wherever a header can be set (a <video> element can't); Referer —
+// which hotlink-protected CDNs (e.g. phncdn) check, answering 403 without it —
+// has to be rewritten at the network layer with a declarativeNetRequest session
+// rule.
 
-/** `urlFilter` matching every URL on `url`'s host (and its subdomains). */
-export const hostFilter = (url: string): string => `||${new URL(url).hostname}`;
+/** Whose media: a Detection, a classify Candidate, or a job's headers. */
+export type PageAccess = { headers: CapturedHeaders; pageUrl?: string };
 
-/** The Referer the side panel sends for a detection's media: the page's own,
- *  or failing that the page's origin. */
-export const refererFor = (d: Pick<Detection, 'headers' | 'pageUrl'>): string =>
-  d.headers.referer ?? d.pageUrl;
+/** What a Referer rule covers: that one URL, or every URL on its host (and the
+ *  host's subdomains). */
+export type Scope = 'url' | 'host';
 
-/** The captured headers fetch() is allowed to send. */
-export function authHeaders(h: CapturedHeaders): Record<string, string> {
-  return h.authorization ? { Authorization: h.authorization } : {};
+/** The Referer for a page's media: the captured one, or failing that the page.
+ *  Only an http(s) page counts: an opaque frame's initiator is the string "null". */
+export const refererFor = ({ headers, pageUrl }: PageAccess): string | undefined =>
+  headers.referer || (pageUrl && /^https?:/i.test(pageUrl) ? pageUrl : undefined);
+
+/** The captured headers a script is allowed to set itself. */
+const authHeaders = ({ authorization }: CapturedHeaders): Record<string, string> =>
+  authorization ? { Authorization: authorization } : {};
+
+/** fetch() with the page's cookies and Authorization, on top of `init`. */
+export function pageFetch(
+  url: string,
+  access: PageAccess,
+  init: RequestInit & { headers?: Record<string, string> } = {},
+): Promise<Response> {
+  return fetch(url, {
+    ...init,
+    headers: { ...init.headers, ...authHeaders(access.headers) },
+    credentials: 'include',
+  });
 }
+
+/** The same two for hls.js. Setting a header throws until the XHR is open;
+ *  hls.js then opens it and calls this again. */
+export const hlsXhrSetup =
+  (access: PageAccess) =>
+  (xhr: XMLHttpRequest): void => {
+    xhr.withCredentials = true;
+    for (const [name, value] of Object.entries(authHeaders(access.headers))) {
+      xhr.setRequestHeader(name, value);
+    }
+  };
 
 // Session rules are shared by every extension context and outlive the service
 // worker, so ids are random, not counted: a counter that restarts at the same
@@ -38,16 +68,19 @@ globalThis.addEventListener?.('pagehide', () => {
 });
 
 /**
- * Force `Referer: <referer>` on this extension's own requests whose URL matches
- * `urlFilter` (declarativeNetRequest syntax: a plain string is a substring
- * match; see `hostFilter` for a whole host). Lives until `removeRefererRule(id)`.
- * Pass `id` when the remover won't have the returned value at hand.
+ * Force the page's Referer on this extension's own requests for `url` (or its
+ * host). Lives until `removeRefererRule(id)`; with no Referer to send there is
+ * no rule and no id. Pass `id` when the remover won't have the returned value
+ * at hand.
  */
 export async function addRefererRule(
-  urlFilter: string,
-  referer: string,
+  url: string,
+  scope: Scope,
+  access: PageAccess,
   id: number = randomRuleId(),
-): Promise<number> {
+): Promise<number | undefined> {
+  const referer = refererFor(access);
+  if (!referer) return undefined;
   installed.add(id);
   await chrome.declarativeNetRequest.updateSessionRules({
     removeRuleIds: [id],
@@ -60,7 +93,8 @@ export async function addRefererRule(
           requestHeaders: [{ header: 'referer', operation: 'set', value: referer }],
         },
         condition: {
-          urlFilter,
+          // A plain string is a substring match; `||host` is the whole host.
+          urlFilter: scope === 'host' ? `||${new URL(url).hostname}` : url,
           // fetch()/XHR are xmlhttprequest; <video> loads are media.
           resourceTypes: ['xmlhttprequest', 'media', 'other'],
           // Only requests made by the extension itself — never the page's own.
@@ -72,19 +106,20 @@ export async function addRefererRule(
   return id;
 }
 
-export async function removeRefererRule(id: number): Promise<void> {
+export async function removeRefererRule(id: number | undefined): Promise<void> {
+  if (id === undefined) return;
   installed.delete(id);
   await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [id] }).catch(() => void 0);
 }
 
-/** Run `fn` with the Referer rule in place; no rule when `referer` is unknown. */
+/** Run `fn` with the Referer rule in place (none without a Referer). */
 export async function withRefererRule<T>(
-  urlFilter: string,
-  referer: string | undefined,
+  url: string,
+  scope: Scope,
+  access: PageAccess,
   fn: () => Promise<T>,
 ): Promise<T> {
-  if (!referer) return fn();
-  const id = await addRefererRule(urlFilter, referer);
+  const id = await addRefererRule(url, scope, access);
   try {
     return await fn();
   } finally {

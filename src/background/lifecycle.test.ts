@@ -54,7 +54,7 @@ describe('start', () => {
     expect(browser.rules()[0].action.requestHeaders?.[0].value).toBe('https://page.example/');
   });
 
-  it('sets no rule without a captured Referer', async () => {
+  it('sets no rule for a job without a Referer', async () => {
     await startJob({ ...job, headers: {} }, det);
     expect(browser.rules()).toEqual([]);
     expect(phase()).toBe('queued');

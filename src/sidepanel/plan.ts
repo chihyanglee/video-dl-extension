@@ -30,10 +30,10 @@ export function outExtension(det: Pick<Detection, 'kind' | 'manifestUrl'>): stri
 /** The job the panel sends to download a detection. */
 export function planJob(det: Detection, variant: Variant | undefined, jobId: string): DownloadJob {
   let source: JobSource;
-  let { headers } = det;
+  // A job has no page URL, so the Referer it falls back to is settled here.
+  const headers = { ...det.headers, referer: refererFor(det) };
   if (det.kind === 'file') {
     source = { type: 'file', url: det.manifestUrl };
-    headers = { ...det.headers, referer: refererFor(det) }; // the page stands in for a missing one
   } else if (det.kind === 'dash') {
     source = { type: 'dash', mpdUrl: det.manifestUrl, videoRepId: variant?.repId ?? '' };
   } else {

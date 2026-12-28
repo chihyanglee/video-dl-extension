@@ -136,7 +136,7 @@ video-dl-extension/
    │  ├─ messages.ts          # typed runtime message channel (Message, send, onMessage)
    │  ├─ storage.ts           # chrome.storage keys shared between contexts
    │  ├─ jobFiles.ts          # a download job's files on disk (OPFS)
-   │  ├─ request.ts           # Referer rewrite (declarativeNetRequest) + auth headers
+   │  ├─ request.ts           # re-request a page's media: cookies, auth, Referer rule
    │  ├─ m3u8.ts              # HLS manifest parser (master/media/keys/endlist)
    │  ├─ mpd.ts               # DASH MPD parser + segment-URL builder
    │  ├─ file.ts              # direct-file extension check

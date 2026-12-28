@@ -1,11 +1,12 @@
 import Hls from 'hls.js';
 import { useEffect, useRef } from 'react';
-import { addRefererRule, hostFilter, removeRefererRule } from '../shared/request';
+import { addRefererRule, hlsXhrSetup, refererFor, removeRefererRule } from '../shared/request';
+import type { Detection } from '../shared/types';
 
 interface Props {
   url: string; // HLS playlist, or the file itself when `native`
   native?: boolean; // direct file → plain <video src>, no hls.js
-  referer: string;
+  detection: Detection; // whose media it is
 }
 
 /**
@@ -13,7 +14,7 @@ interface Props {
  * lifetime, and keeps it to one instance across the panel). HLS streams go through
  * hls.js; direct files play natively (cross-origin playback needs no CORS).
  */
-export function HoverPreview({ url, native, referer }: Props) {
+export function HoverPreview({ url, native, detection }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
@@ -26,7 +27,7 @@ export function HoverPreview({ url, native, referer }: Props) {
     // <video> nor hls.js can set — so a rule for the host lives as long as the
     // player (it streams over many requests). If the rule can't be installed,
     // try without it.
-    const rule = addRefererRule(hostFilter(url), referer).catch(() => undefined);
+    const rule = addRefererRule(url, 'host', detection).catch(() => undefined);
     void rule.then(() => {
       if (unmounted) return;
       if (native) {
@@ -34,9 +35,7 @@ export function HoverPreview({ url, native, referer }: Props) {
         video.play().catch(() => void 0);
       } else if (Hls.isSupported()) {
         hls = new Hls({
-          xhrSetup: (xhr) => {
-            xhr.withCredentials = true;
-          },
+          xhrSetup: hlsXhrSetup(detection),
           maxBufferLength: 4,
         });
         hls.loadSource(url);
@@ -52,11 +51,11 @@ export function HoverPreview({ url, native, referer }: Props) {
       video.removeAttribute('src');
       video.load();
       // Chained on the install, so a quick hover-out can't leave the rule behind.
-      void rule.then((id) => {
-        if (id !== undefined) void removeRefererRule(id);
-      });
+      void rule.then(removeRefererRule);
     };
-  }, [url, native, referer]);
+    // Not `detection` itself: every list update makes a new object, which would
+    // restart the player. These are all the request takes from it.
+  }, [url, native, refererFor(detection), detection.headers.authorization]);
 
   return (
     <video

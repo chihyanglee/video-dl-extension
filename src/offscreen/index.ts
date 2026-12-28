@@ -2,7 +2,7 @@ import { parseMedia, type SegmentRef } from '../shared/m3u8';
 import { onMessage, send } from '../shared/messages';
 import { buildSegmentUrls, parseMpd, type DashRep } from '../shared/mpd';
 import { jobDir } from '../shared/jobFiles';
-import { authHeaders } from '../shared/request';
+import { pageFetch } from '../shared/request';
 import type { DownloadJob, JobPhase, JobProgress, JobSource } from '../shared/types';
 import { decryptSegment, importAesKey, parseIv } from './decrypt';
 import { fetchBytes } from './fetcher';
@@ -199,7 +199,7 @@ async function fetchDirect(
   void report(job, 'saving'); // no percent yet: an indeterminate bar
   // Chrome types the File by its name, and renames a typeless download to .txt.
   const name = `file${job.filename.slice(job.filename.lastIndexOf('.'))}`;
-  const res = await fetch(url, { headers: authHeaders(job.headers), credentials: 'include', signal });
+  const res = await pageFetch(url, job, { signal });
   if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
   const total = Number(res.headers.get('content-length')) || 0;
   let received = 0;

@@ -32,7 +32,7 @@ Needs Node ≥ 22.12 (vitest 5). Load `dist/` as an unpacked extension at
   `shared/mpd.ts`), AES (`offscreen/decrypt.ts`), `offscreen/fetcher.ts`,
   `background/classify.ts`, `background/store.ts`, `background/jobs.ts`,
   `background/lifecycle.ts`,
-  `shared/jobState.ts`, `sidepanel/fetch.ts`, `sidepanel/format.ts`,
+  `shared/jobState.ts`, `shared/request.ts`, `sidepanel/fetch.ts`, `sidepanel/format.ts`,
   `sidepanel/plan.ts`, and the thumbnail cache. Add a `*.test.ts` beside the
   module. Prefer a unit test for any change to parsing or crypto.
   `testing/fakeBrowser.ts` is the one in-memory `chrome` + OPFS for tests;
@@ -117,8 +117,8 @@ closes itself when its queue is empty.
 **`src/shared/`** — `types.ts` (`Detection`, `DownloadJob`, `JobProgress`,
 `JobRecord`), `jobState.ts` (the panel's pure decisions about job records),
 `messages.ts` (the `Message` union, `send`, `onMessage`), `storage.ts` (shared
-storage keys), `jobFiles.ts` (a job's files on disk), `request.ts` (Referer
-rules, `authHeaders`), `m3u8.ts`, `mpd.ts`, `file.ts`, `hash.ts`.
+storage keys), `jobFiles.ts` (a job's files on disk), `request.ts` (how a page's
+media is re-requested: cookies, `Authorization`, Referer rules), `m3u8.ts`, `mpd.ts`, `file.ts`, `hash.ts`.
 
 ### How data moves
 
@@ -185,16 +185,23 @@ real owner.
     (`NotReadableError`) on about 7 runs in 8;
   - all segments as byte arrays: peak memory over twice the video's size.
   Verify changes here with the `big` E2E case, and run it more than once.
-- **Referer rules have one implementation: `shared/request.ts`.** `fetch` drops
-  `Referer` (and `Cookie` / `User-Agent` / `Origin`), and hotlink-protected CDNs
-  (e.g. phncdn) 403 without it — which breaks detection, thumbnails, preview and
-  download alike. So it is rewritten with a `declarativeNetRequest` session
+- **Re-requesting a page's media has one implementation: `shared/request.ts`.**
+  Policy, for every request (detection, jobs, thumbnails, preview, probe):
+  cookies (`credentials: 'include'`); the captured `Authorization` wherever a
+  header can be set (not on a `<video>`); `Referer` = the captured one, else the
+  page (`refererFor`). A caller says only whose media (`PageAccess`: a
+  detection, a candidate, a job's headers) and, for a rule, the `Scope`: `'url'`
+  for one request, `'host'` for a player or a job. Use `pageFetch`,
+  `hlsXhrSetup`, `withRefererRule` / `addRefererRule` + `removeRefererRule`.
+  A job has no `pageUrl`, so `sidepanel/plan.ts` puts the effective Referer in
+  its headers.
+  Why a rule: `fetch` drops `Referer`, and hotlink-protected CDNs (e.g. phncdn)
+  403 without it, so it is rewritten with a `declarativeNetRequest` session
   rule, limited to the extension's own requests (`initiatorDomains`). Session
   rules are shared by all contexts and outlive the service worker, hence random
   ids. Offscreen documents **can't** call `declarativeNetRequest`: the service
-  worker owns a job's rule, with an id derived from the job id. Cookies ride on
-  `credentials: 'include'`; `Authorization` is allowed and comes from
-  `authHeaders`. Known limit: a job's rule covers the manifest's (or direct file's) host only, so
+  worker owns a job's rule, with an id derived from the job id. Known limit: a
+  job's rule covers the manifest's (or direct file's) host only, so
   hotlink-protected segments served from a different host still 403.
 - **Live and DRM streams are listed but never downloaded** (`supported: false`
   with an `unsupportedReason`). Keep that.

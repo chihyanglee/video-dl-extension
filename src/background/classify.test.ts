@@ -397,10 +397,10 @@ describe('manifest request', () => {
     expect(browser.rules()).toEqual([]);
   });
 
-  it('has no rule and no Authorization when the page sent neither', async () => {
+  it('sends the page as the Referer and no Authorization when the page sent neither', async () => {
     responses.set(LOW, media());
     await classifyHls(candidate(LOW));
-    expect(requests[0].rules).toEqual([]);
+    expect(requests[0].rules.map((r) => r.action.requestHeaders?.[0].value)).toEqual(['https://page.example/watch']);
     expect(requests[0].init).toEqual({ headers: {}, credentials: 'include' });
   });
 });

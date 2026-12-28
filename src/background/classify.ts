@@ -1,7 +1,7 @@
 import { hashId } from '../shared/hash';
 import { isMaster, parseMaster, parseMedia, type MediaPlaylist } from '../shared/m3u8';
 import { parseMpd } from '../shared/mpd';
-import { authHeaders, withRefererRule } from '../shared/request';
+import { pageFetch, withRefererRule, type PageAccess } from '../shared/request';
 import type { CapturedHeaders, Detection, Variant } from '../shared/types';
 import { getDetections, mutateDetections } from './store';
 
@@ -78,11 +78,9 @@ async function groupHolds(tabId: number, gid: string, url: string): Promise<bool
  * hotlink-protected CDNs 403 and the stream is never detected. Undefined when
  * it can't be fetched (transient / blocked): the candidate is skipped silently.
  */
-async function fetchManifest(url: string, headers: CapturedHeaders): Promise<string | undefined> {
+async function fetchManifest(url: string, access: PageAccess): Promise<string | undefined> {
   try {
-    const res = await withRefererRule(url, headers.referer, () =>
-      fetch(url, { headers: authHeaders(headers), credentials: 'include' }),
-    );
+    const res = await withRefererRule(url, 'url', access, () => pageFetch(url, access));
     return res.ok ? await res.text() : undefined;
   } catch {
     return undefined;
@@ -95,7 +93,7 @@ export async function classifyHls(c: Candidate): Promise<void> {
   const group = amplifyGroupId(c.url);
   const id = hashId(group ?? c.url);
   if (group ? await groupHolds(c.tabId, id, c.url) : await isKnown(c.tabId, id)) return;
-  const text = await fetchManifest(c.url, c.headers);
+  const text = await fetchManifest(c.url, c);
   if (!text?.includes('#EXTM3U')) return; // not a real playlist
 
   // Demuxed providers (X/Twitter amplify) expose per-rendition video + audio
@@ -141,7 +139,7 @@ async function masterDetection(c: Candidate, id: string, text: string): Promise<
   const { variants } = parseMaster(text, c.url);
   if (!variants.length) return undefined;
   // Probe the top variant to learn duration / encryption / live (one cheap fetch).
-  const probeText = await fetchManifest(variants[0].url, c.headers);
+  const probeText = await fetchManifest(variants[0].url, c);
   const probe = probeText?.includes('#EXTM3U') ? parseMedia(probeText, variants[0].url) : undefined;
   return newDetection(c, id, {
     kind: 'master',
@@ -232,7 +230,7 @@ async function classifyGrouped(c: Candidate, gid: string, text: string): Promise
 export async function classifyDash(c: Candidate): Promise<void> {
   const id = hashId(c.url);
   if (await isKnown(c.tabId, id)) return;
-  const text = await fetchManifest(c.url, c.headers);
+  const text = await fetchManifest(c.url, c);
   if (!text?.includes('<MPD')) return;
 
   const mpd = parseMpd(text, c.url);
