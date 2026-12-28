@@ -43,8 +43,8 @@ download button, never partly downloaded (one gap: §5).
   own. X/Twitter pages often request renditions without the master, so all
   playlists sharing an `amplify_video/<id>` or `tweet_video/<id>` form one row:
   the video renditions are its qualities, and the audio rendition, once the page
-  has requested it, is muxed in. The row can't be downloaded before a video
-  rendition is seen. A master, when seen, replaces them.
+  has requested it, is muxed in. Before a video rendition is seen the row can't
+  be downloaded, and says so. A master, when seen, replaces them.
 
 ### DASH (`.mpd`)
 - **Static, single-period** MPDs with `SegmentTemplate` addressing: `$Number$`

@@ -216,16 +216,18 @@ const see = async (...urls: string[]) => {
 describe('X/Twitter renditions', () => {
   beforeEach(serveX);
 
-  it('lists an audio rendition seen first, not yet downloadable', async () => {
+  it('lists an audio rendition seen first as not downloadable yet, and says why', async () => {
     await see(X_AUDIO);
-    const [row] = await rows();
-    expect(row).toMatchObject({ kind: 'master', variants: [], audioUrl: X_AUDIO, supported: false });
-    expect(row.unsupportedReason).toBeUndefined();
+    expect(await rows()).toMatchObject([
+      { kind: 'master', variants: [], audioUrl: X_AUDIO, supported: false, unsupportedReason: 'No video detected yet' },
+    ]);
   });
 
   it('collects renditions into one row, tallest first', async () => {
     await see(X_AUDIO, X_360);
-    expect(await rows()).toMatchObject([{ supported: true, variants: [{ url: X_360 }] }]);
+    const [row] = await rows();
+    expect(row).toMatchObject({ supported: true, variants: [{ url: X_360 }] });
+    expect(row.unsupportedReason).toBeUndefined(); // the reason goes with the first video
     await see(X_720);
     expect(await rows()).toMatchObject([
       {
