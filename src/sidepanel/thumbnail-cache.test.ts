@@ -1,21 +1,10 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-
-function installChromeMock() {
-  const data: Record<string, unknown> = {};
-  (globalThis as any).chrome = {
-    storage: { local: {
-      get: async (k: string) => ({ [k]: data[k] }),
-      set: async (obj: Record<string, unknown>) => { Object.assign(data, obj); },
-      remove: async (keys: string[]) => { for (const k of keys) delete data[k]; },
-    } },
-  };
-  return data;
-}
+import { installFakeBrowser } from '../testing/fakeBrowser';
 
 describe('thumbnail cache eviction', () => {
   let data: Record<string, unknown>;
   beforeEach(() => {
-    data = installChromeMock();
+    data = installFakeBrowser().local;
   });
 
   it('indexes every id when rows finish at the same time', async () => {

@@ -142,11 +142,12 @@ video-dl-extension/
    │  ├─ file.ts              # direct-file extension check
    │  └─ hash.ts              # stable id hash for manifest URLs
    ├─ background/
-   │  ├─ index.ts             # SW entry: badge, routing, starting jobs, saving files
+   │  ├─ index.ts             # SW entry: badge, tab clean-up, listeners, routing
    │  ├─ detect.ts            # webRequest: spot candidates + capture headers
    │  ├─ classify.ts          # candidate → Detection (fetch + parse + de-dup)
    │  ├─ store.ts             # per-tab detection list (storage.session), sole writer
-   │  └─ jobs.ts              # download job records (storage.session), sole writer
+   │  ├─ jobs.ts              # download job records (storage.session), sole writer
+   │  └─ lifecycle.ts         # a job from start to release: rule, files, download
    ├─ offscreen/
    │  ├─ offscreen.html
    │  ├─ index.ts             # job queue: fetch (tracks → mux, or a direct file) → save
@@ -154,6 +155,8 @@ video-dl-extension/
    │  ├─ decrypt.ts           # AES-128-CBC (Web Crypto) + IV derivation
    │  ├─ ffmpeg.ts            # muxToMp4: one remux in a fresh worker
    │  └─ mux-worker.ts        # ffmpeg.wasm reading/writing the job's files
+   ├─ testing/
+   │  └─ fakeBrowser.ts       # in-memory chrome + OPFS, for unit tests only
    └─ sidepanel/
       ├─ index.html
       ├─ main.tsx

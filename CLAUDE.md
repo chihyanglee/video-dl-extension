@@ -30,10 +30,11 @@ Needs Node ≥ 22.12 (vitest 5). Load `dist/` as an unpacked extension at
 
 - **Unit tests (vitest)** cover the pure modules: the parsers (`shared/m3u8.ts`,
   `shared/mpd.ts`), AES (`offscreen/decrypt.ts`), `offscreen/fetcher.ts`,
-  `background/store.ts`, `background/jobs.ts`, `shared/jobState.ts`,
-  `sidepanel/fetch.ts`, `sidepanel/format.ts`, and the thumbnail cache. Add a
-  `*.test.ts` beside the module. Prefer a unit test for any change to parsing
-  or crypto.
+  `background/store.ts`, `background/jobs.ts`, `background/lifecycle.ts`,
+  `shared/jobState.ts`, `sidepanel/fetch.ts`, `sidepanel/format.ts`, and the
+  thumbnail cache. Add a `*.test.ts` beside the module. Prefer a unit test for
+  any change to parsing or crypto. `testing/fakeBrowser.ts` is the one
+  in-memory `chrome` + OPFS for tests; extend it rather than hand-writing mocks.
 - **End-to-end (`e2e/run.mjs`)** loads `dist/` into headless Chrome, serves
   generated fixtures from localhost, clicks through the real side panel, and
   checks each saved file with ffprobe. Run it for anything that touches
@@ -73,8 +74,12 @@ mid-download, so it holds **no state in memory** and does no heavy work.
 - `store.ts` — the per-tab `Detection[]` in `chrome.storage.session`. The only
   writer; every write is one atomic `mutateDetections`.
 - `jobs.ts` — download job records (`JobRecord`) in `chrome.storage.session`.
-  The only writer; every write is one atomic `mutateJob`.
-- `index.ts` — badge, tab cleanup, message routing, starting jobs, saving files.
+  The only writer; every write is one atomic `mutateJob`. Also the rules on a
+  record: the first end wins, and which jobs are dead without an offscreen
+  document.
+- `lifecycle.ts` — a job from start to release: the offscreen document, the
+  job's Referer rule, its files, the download link, the dead-job check.
+- `index.ts` — badge, tab cleanup, listeners, message routing.
 
 **`src/offscreen/` — offscreen document.** Runs every download job (it
 survives long work and has Workers). Created by the service worker for a job;
@@ -93,8 +98,8 @@ closes itself when its queue is empty.
   only when the undo window closes.
 - `useDetections.ts` — active tab + its live detection list.
 - `useJobs.ts` — download jobs: the stored records overlaid with the panel's
-  own entries; start / cancel / clear; fails jobs whose offscreen document
-  died.
+  own entries; start / cancel / clear; asks the service worker to check on jobs
+  when the offscreen document is gone.
 - `StreamRow.tsx` — one row; its text comes from `format.ts` (durations,
   sizes, job status, error messages). `Thumb.tsx` — poster frame + preview
   (hover, click or keyboard); `HoverPreview.tsx` — the mini-player.
@@ -121,9 +126,10 @@ that key. Writing the list *is* the notification; there is nothing to broadcast.
 1. Panel `useJobs.start` sends `START_DOWNLOAD` with a `DownloadJob` and the
    `Detection` snapshot, and shows its own `preparing` entry until the record
    appears.
-2. Service worker writes `job:<detectionId>` (`preparing`, later `queued` or
-   `error`), then `startJob` installs the job's Referer rule, creates the
-   offscreen document if needed, and resends `OFFSCREEN_START` until it is acked.
+2. Service worker (`lifecycle.startJob`) writes `job:<detectionId>`
+   (`preparing`, later `queued` or `error`), installs the job's Referer rule,
+   creates the offscreen document if needed, and resends `OFFSCREEN_START` until
+   it is acked.
 3. Offscreen document queues the job (one at a time) and broadcasts
    `JOB_PROGRESS`. The service worker writes it into the record (the first
    terminal phase wins; unchanged phase + percent is not written) and, on a
@@ -143,8 +149,10 @@ that key. Writing the list *is* the notification; there is nothing to broadcast.
    reaches nobody.
 
 Nothing reports the end of a job whose offscreen document died (out of memory),
-so the panel checks for the document after a quiet spell and reports the failure
-to the service worker itself (`useJobs`; a `preparing` record gets 20 s first).
+so the panel checks for the document after a quiet spell and, finding none, sends
+`CHECK_JOBS` (`useJobs`). The service worker looks again and fails the dead jobs,
+releasing them like any failed job (`lifecycle.checkJobs`; a `preparing` record
+gets 20 s first).
 
 **Messages.** `runtime.sendMessage` broadcasts to every context but the sender,
 so nothing is relayed. An `onMessage` handler must return `undefined` for a
@@ -217,7 +225,7 @@ real owner.
   it's declared as an explicit build input in `vite.config.ts`
   (`build.rolldownOptions.input.offscreen` — Vite 8 bundles with Rolldown). If
   you rename/move `offscreen.html`, update both that input
-  and `OFFSCREEN_PATH` in `src/background/index.ts`.
+  and `OFFSCREEN_PATH` in `src/background/lifecycle.ts`.
 - **`webRequest` is observational only** in MV3 (no blocking). Detection uses
   `onBeforeSendHeaders` (capture) + `onHeadersReceived` (classify). Skip requests
   whose `initiator` is `chrome-extension://` to avoid detecting our own fetches.

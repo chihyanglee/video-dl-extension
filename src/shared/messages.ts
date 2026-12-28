@@ -17,6 +17,8 @@ export type Message =
   // `detection` is the snapshot kept in the job's record.
   | { type: 'START_DOWNLOAD'; job: DownloadJob; detection: Detection }
   | { type: 'CLEAR_JOBS'; detectionId?: StreamId } // finished records only
+  // Jobs have gone quiet and there is no offscreen document: fail the dead ones.
+  | { type: 'CHECK_JOBS' }
   // side panel -> offscreen
   | { type: 'CANCEL_DOWNLOAD'; jobId: string }
   // service worker -> offscreen (acked with { ok: true } once the job is queued)
@@ -26,8 +28,7 @@ export type Message =
   // documents have no chrome.downloads, and only the worker outlives the copy.
   | { type: 'SAVE_JOB_OUTPUT'; url: string; filename: string; jobId: string }
   // offscreen -> service worker (records it; cleans up on terminal phases) +
-  // side panel (a sign of life: repeats a pending cancel). The side panel sends the terminal one itself for a job whose
-  // offscreen document died.
+  // side panel (a sign of life: repeats a pending cancel).
   | { type: 'JOB_PROGRESS'; progress: JobProgress };
 
 /** What a handler answers with. */

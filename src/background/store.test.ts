@@ -1,18 +1,12 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import type { Detection } from '../shared/types';
+import { installFakeBrowser } from '../testing/fakeBrowser';
 import { clearTab, getDetections, mutateDetections, patchDetection, removeDetection } from './store';
 
 let data: Record<string, unknown>;
 
 beforeEach(() => {
-  data = {};
-  (globalThis as any).chrome = {
-    storage: { session: {
-      get: async (k: string) => ({ [k]: data[k] }),
-      set: async (obj: Record<string, unknown>) => { Object.assign(data, obj); },
-      remove: async (k: string) => { delete data[k]; },
-    } },
-  };
+  data = installFakeBrowser().session;
 });
 
 const det = (id: string, tabId: number): Detection => ({

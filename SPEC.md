@@ -342,7 +342,9 @@ interface DownloadJob {
   mid-download (covered by the `big` E2E case).
 - **Offscreen document death** (e.g. out of memory): nothing can report the
   job's end, so the side panel checks that the document still exists once its
-  jobs have been silent for 2 s, and fails them if not.
+  jobs have been silent for 2 s. If not, it sends `CHECK_JOBS`; the service
+  worker checks again, fails the jobs that can no longer end (a start gets 20 s)
+  and releases their rules and files.
 
 ---
 

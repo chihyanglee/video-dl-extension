@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fileExt } from '../shared/file';
 import { onMessage, send } from '../shared/messages';
-import { isDeadWithoutOffscreen, overlayJobs } from '../shared/jobState';
+import { overlayJobs } from '../shared/jobState';
 import { refererFor } from '../shared/request';
 import { detectionIdOfJobKey, jobKey } from '../shared/storage';
 import {
@@ -161,30 +161,15 @@ export function useJobs() {
 
   // The offscreen document can die mid-job (out of memory on a huge stream),
   // and then nothing ever reports the job's end. Once its jobs have been silent
-  // for a while, check that the document still exists; if not, fail them. Only
-  // the service worker's record says how: it ignores this for a job that ended.
+  // for a while, check that the document still exists; if not, have the service
+  // worker fail the dead ones.
   useEffect(() => {
-    const running = Object.values(records).filter((r) => !isTerminal(r.progress.phase));
-    if (!running.length) return;
+    if (!Object.values(records).some((r) => !isTerminal(r.progress.phase))) return;
     const timer = setInterval(async () => {
       const docs = await chrome.runtime.getContexts({
         contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
       });
-      if (docs.length) return;
-      for (const record of running) {
-        if (!isDeadWithoutOffscreen(record, Date.now())) continue;
-        const { jobId, detectionId } = record.progress;
-        cancelling.current.delete(jobId);
-        void send({
-          type: 'JOB_PROGRESS',
-          progress: {
-            jobId,
-            detectionId,
-            phase: 'error',
-            error: 'The download stopped unexpectedly (possibly out of memory)',
-          },
-        });
-      }
+      if (!docs.length) void send({ type: 'CHECK_JOBS' });
     }, WATCHDOG_MS);
     return () => clearInterval(timer); // every record update restarts the wait
   }, [records]);
