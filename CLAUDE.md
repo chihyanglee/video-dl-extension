@@ -30,7 +30,8 @@ Needs Node ≥ 22.12 (vitest 5). Load `dist/` as an unpacked extension at
 
 - **Unit tests (vitest)** cover the pure modules: the parsers (`shared/m3u8.ts`,
   `shared/mpd.ts`), AES (`offscreen/decrypt.ts`), `offscreen/fetcher.ts`,
-  `background/store.ts`, `background/jobs.ts`, `background/lifecycle.ts`,
+  `background/classify.ts`, `background/store.ts`, `background/jobs.ts`,
+  `background/lifecycle.ts`,
   `shared/jobState.ts`, `sidepanel/fetch.ts`, `sidepanel/format.ts`, and the
   thumbnail cache. Add a `*.test.ts` beside the module. Prefer a unit test for
   any change to parsing or crypto. `testing/fakeBrowser.ts` is the one

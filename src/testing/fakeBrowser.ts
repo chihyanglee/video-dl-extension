@@ -84,6 +84,8 @@ export function installFakeBrowser() {
     /** Every message sent, and what answers them (undefined: nobody). */
     sent: [] as unknown[],
     respond: (_msg: unknown): unknown => undefined,
+    /** Open tabs by id; chrome.tabs.get rejects for any other. */
+    tabs: new Map<number, { title?: string; url?: string }>(),
   };
 
   vi.stubGlobal('chrome', {
@@ -111,6 +113,13 @@ export function installFakeBrowser() {
         return id;
       },
       search: async ({ id }: { id: number }) => [downloads.get(id)].filter(Boolean),
+    },
+    tabs: {
+      get: async (tabId: number) => {
+        const tab = fake.tabs.get(tabId);
+        if (!tab) throw new Error(`No tab with id: ${tabId}.`);
+        return { id: tabId, ...tab };
+      },
     },
     offscreen: {
       Reason: { WORKERS: 'WORKERS', BLOBS: 'BLOBS' },

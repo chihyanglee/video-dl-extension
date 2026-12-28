@@ -63,6 +63,15 @@ async function isKnown(tabId: number, id: string): Promise<boolean> {
   return (await getDetections(tabId)).some((d) => d.id === id);
 }
 
+/** The same early-out for an X/Twitter group, which is stored under the group's
+ *  id rather than this URL's: is the URL already part of it? A real master for a
+ *  synthesized group isn't, so it is still fetched. */
+async function groupHolds(tabId: number, gid: string, url: string): Promise<boolean> {
+  return (await getDetections(tabId)).some(
+    (d) => d.id === gid && (d.manifestUrl === url || d.audioUrl === url || belongsToMaster(d, url)),
+  );
+}
+
 /**
  * Re-fetch a manifest the way the page did: cookies, Authorization, and the
  * page's Referer forced for real (shared/request.ts) — without it,
@@ -83,8 +92,9 @@ async function fetchManifest(url: string, headers: CapturedHeaders): Promise<str
 // --- HLS ------------------------------------------------------------------
 
 export async function classifyHls(c: Candidate): Promise<void> {
-  const id = hashId(c.url);
-  if (await isKnown(c.tabId, id)) return;
+  const group = amplifyGroupId(c.url);
+  const id = hashId(group ?? c.url);
+  if (group ? await groupHolds(c.tabId, id, c.url) : await isKnown(c.tabId, id)) return;
   const text = await fetchManifest(c.url, c.headers);
   if (!text?.includes('#EXTM3U')) return; // not a real playlist
 
@@ -92,8 +102,7 @@ export async function classifyHls(c: Candidate): Promise<void> {
   // playlists and often don't surface a master. Collapse everything sharing a
   // video id into one detection so it's a single row with a quality picker and
   // a muxable audio track.
-  const group = amplifyGroupId(c.url);
-  if (group) return classifyGrouped(c, hashId(group), text);
+  if (group) return classifyGrouped(c, id, text);
 
   if (isMaster(text)) {
     const master = await masterDetection(c, id, text);
