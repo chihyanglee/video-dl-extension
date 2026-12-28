@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { fileExt } from '../shared/file';
 import { isTerminal, type Detection, type JobProgress, type Variant } from '../shared/types';
 import { DebugPanel } from './DebugPanel';
 import {
@@ -13,6 +12,7 @@ import {
   variantLabel,
 } from './format';
 import { Icon } from './icons';
+import { baseName, outExtension, sanitizeName } from './plan';
 import { Thumb } from './Thumb';
 
 interface Props {
@@ -29,10 +29,6 @@ interface Props {
 // quality has to live outside it.
 const picks = new Map<string, number>();
 
-function defaultName(det: Detection): string {
-  return det.customName ?? det.pageTitle ?? new URL(det.manifestUrl).hostname;
-}
-
 export function StreamRow({
   detection,
   progress,
@@ -43,27 +39,24 @@ export function StreamRow({
   onDismiss,
 }: Props) {
   const [selected, setSelected] = useState(() => picks.get(detection.id) ?? 0); // variant index
-  const [name, setName] = useState(() => defaultName(detection));
+  const [name, setName] = useState(() => baseName(detection));
 
   const { supported, variants, kind } = detection;
   const variant: Variant | undefined = variants[selected] ?? variants[0];
   const active = !!progress && !isTerminal(progress.phase);
   const phase = progress?.phase;
   const kindLabel = kind === 'dash' ? 'DASH' : kind === 'file' ? 'FILE' : 'HLS';
-  // Output extension shown next to the editable name (files keep theirs; HLS/DASH → mp4).
-  const outExt = (kind === 'file' && fileExt(detection.manifestUrl)) || 'mp4';
+  const outExt = outExtension(detection); // shown next to the editable name
   const duration = formatDuration(detection.durationSec);
   const size = detection.bytes ? formatBytes(detection.bytes) : variant ? formatEstimate(detection, variant) : '';
 
   const commitName = () => {
-    const trimmed = name.trim();
-    if (!trimmed) {
-      setName(defaultName(detection)); // empty → revert
-      return;
-    }
-    if (trimmed !== (detection.customName ?? detection.pageTitle)) {
-      onRename(detection, trimmed);
-    }
+    const current = baseName(detection);
+    // Untouched: not re-sanitised, as a name cut at the length limit may end in a space.
+    if (name === current) return;
+    const clean = sanitizeName(name);
+    setName(clean || current); // show what will be saved; empty → revert
+    if (clean && clean !== current) onRename(detection, clean);
   };
 
   const pick = (index: number) => {

@@ -2,15 +2,15 @@
 
 A pure-extension Chrome (Manifest V3) video downloader. It detects **non-DRM HLS
 and DASH streams plus direct video files** on any page, lists them in a side
-panel with **thumbnails + on-hover preview**, and downloads a chosen quality as a
-clean **`.mp4`** using **ffmpeg.wasm** — entirely in the browser, **no companion
-app required**.
+panel with **thumbnails + on-hover preview**, and downloads a chosen HLS or DASH
+quality as a clean **`.mp4`** using **ffmpeg.wasm** (a direct file is saved as it
+is) — entirely in the browser, **no companion app required**.
 
 This mirrors the architecture of Video DownloadHelper **v10**, which retired its
 native companion app (CoApp) in December 2025 and moved the muxing into
 ffmpeg.wasm in the browser.
 
-> Full design rationale and the decision log live in [`SPEC.md`](./SPEC.md).
+> Scope, reliability and known limits are specified in [`SPEC.md`](./SPEC.md).
 
 ---
 
@@ -23,9 +23,10 @@ ffmpeg.wasm in the browser.
   quality variants, duration, encryption/DRM, and live-vs-VOD.
 - **DASH download**: parse the MPD, fetch the chosen video representation + best
   audio representation, and **mux them** into one mp4 with ffmpeg (`-c copy`).
-- **Direct files**: fetched in the side panel and saved as a blob (no ffmpeg).
-  The fetch carries the page `Referer` via a scoped `declarativeNetRequest` rule
-  so hotlink-protected CDNs don't return a 403 error page.
+- **Direct files**: streamed to disk by the offscreen document and saved as they
+  are (no ffmpeg); closing the panel doesn't stop them. The fetch carries the
+  page `Referer` via a scoped `declarativeNetRequest` rule so that
+  hotlink-protected CDNs don't return a 403 error page.
 - **Side panel UI** (React): per-tab stream list, toolbar badge count, pause
   detection, clear the list (with undo), light and dark themes. Downloads are
   listed whichever tab is active, and survive closing the panel.
@@ -35,7 +36,8 @@ ffmpeg.wasm in the browser.
 - **Lazy thumbnails** captured to `<canvas>` and cached in `chrome.storage` —
   HLS via hls.js, DASH via manual MSE, direct files from a fetched blob
   (best-effort; falls back to a placeholder on CORS/codec failure).
-- **On-hover mini-player** preview (single live instance at a time).
+- **Mini-player** preview on hover, click or keyboard, for HLS and direct files
+  (single live instance at a time).
 - **Download pipeline** running in an offscreen document:
   fetch segments (concurrent + retry) → AES-128 decrypt (if needed) → concat →
   ffmpeg.wasm remux (`-c copy`, no re-encode) → save via the service worker
@@ -61,24 +63,25 @@ ffmpeg.wasm in the browser.
 Three MV3 execution contexts, each with one job:
 
 ```
-┌──────────────────────┐   observe network   ┌──────────────────────────┐
-│  Service Worker       │◄────────────────────│  Page traffic (.m3u8)     │
-│  (background)         │                     └──────────────────────────┘
-│  • webRequest detect  │
-│  • capture headers    │   storage.session (detections + headers)
-│  • per-tab state+badge │◄────────────────────────────┐
-│  • dispatch jobs      │                               │
-└────────┬─────────────┘                               │ read / push
-         │ START_DOWNLOAD (job spec)                    │
-         ▼                                              │
-┌──────────────────────┐    JOB_PROGRESS    ┌──────────┴───────────────┐
-│  Offscreen Document   │───────────────────▶│  Side Panel (React)       │
-│  (download worker)    │                    │  • stream list + badge    │
-│  fetch → decrypt →    │                    │  • lazy cached thumbnails │
-│  file on disk (OPFS)  │                    │  • hover mini-player      │
-│  → ffmpeg.wasm → SW   │                    │  • quality + progress     │
-│  → chrome.downloads   │                    │                           │
-└──────────────────────┘                    └──────────────────────────┘
+┌────────────────────────┐  observe network  ┌───────────────────────────┐
+│  Service Worker        │◄──────────────────│  Page traffic             │
+│  (background)          │                   └───────────────────────────┘
+│  • webRequest detect   │
+│  • capture headers     │   storage.session (detections + job records)
+│  • per-tab state+badge │─────────────────────────────────────────────┐
+│  • dispatch jobs       │◄───────────────────────────────────────────┐│
+│  • chrome.downloads    │       START_DOWNLOAD                       ││
+└────────┬───────────────┘                                            ││
+         │ OFFSCREEN_START (job spec)                                 ││
+         ▼                                                            │▼
+┌────────────────────────┐   JOB_PROGRESS    ┌────────────────────────┴──┐
+│  Offscreen Document    │──────────────────▶│  Side Panel (React)       │
+│  (download worker)     │  (also to the SW) │  • stream list            │
+│  fetch → decrypt →     │                   │  • lazy cached thumbnails │
+│  files on disk (OPFS)  │◄──────────────────│  • hover mini-player      │
+│  → ffmpeg.wasm         │   CANCEL_DOWNLOAD │  • quality + progress     │
+│  → SAVE_JOB_OUTPUT     │                   │                           │
+└────────────────────────┘                   └───────────────────────────┘
 ```
 
 **Why an offscreen document?** The MV3 service worker is killed after ~30s idle
@@ -92,8 +95,8 @@ document owns its job queue and closes itself when the queue is empty.
 
 **How does the panel learn about detections?** Through storage, not messages.
 The SW is the only writer of the per-tab list in `chrome.storage.session`; the
-side panel and the toolbar badge both watch `storage.onChanged`. Runtime
-messages carry only commands and download progress.
+side panel and the toolbar badge both watch `storage.onChanged`. Download
+progress reaches the panel the same way, through the job records the SW writes.
 
 **Why ffmpeg.wasm (single-threaded)?** Multithreaded ffmpeg needs
 `SharedArrayBuffer` → cross-origin isolation (COOP/COEP), which is painful for
@@ -113,13 +116,14 @@ the wasm filesystem.
 
 ```
 video-dl-extension/
-├─ SPEC.md                    # design + decision log
+├─ SPEC.md                    # scope, reliability, risks
 ├─ README.md
 ├─ CLAUDE.md                  # guidance for AI agents working in this repo
 ├─ package.json
 ├─ vite.config.ts             # crxjs + react; declares offscreen.html input
 ├─ tsconfig.json
 ├─ public/
+│  ├─ icons/                  # extension icons
 │  └─ ffmpeg-core/            # bundled single-thread ffmpeg.wasm core (local)
 │     ├─ ffmpeg-core.js
 │     └─ ffmpeg-core.wasm     # ~32 MB
@@ -136,33 +140,37 @@ video-dl-extension/
    │  ├─ messages.ts          # typed runtime message channel (Message, send, onMessage)
    │  ├─ storage.ts           # chrome.storage keys shared between contexts
    │  ├─ jobFiles.ts          # a download job's files on disk (OPFS)
-   │  ├─ request.ts           # Referer rewrite (declarativeNetRequest) + auth headers
+   │  ├─ request.ts           # re-request a page's media: cookies, auth, Referer rule
    │  ├─ m3u8.ts              # HLS manifest parser (master/media/keys/endlist)
    │  ├─ mpd.ts               # DASH MPD parser + segment-URL builder
    │  ├─ file.ts              # direct-file extension check
    │  └─ hash.ts              # stable id hash for manifest URLs
    ├─ background/
-   │  ├─ index.ts             # SW entry: badge, routing, starting jobs, saving files
+   │  ├─ index.ts             # SW entry: badge, tab clean-up, listeners, routing
    │  ├─ detect.ts            # webRequest: spot candidates + capture headers
    │  ├─ classify.ts          # candidate → Detection (fetch + parse + de-dup)
    │  ├─ store.ts             # per-tab detection list (storage.session), sole writer
-   │  └─ jobs.ts              # HLS/DASH job records (storage.session), sole writer
+   │  ├─ jobs.ts              # download job records (storage.session), sole writer
+   │  └─ lifecycle.ts         # a job from start to release: rule, files, download
    ├─ offscreen/
    │  ├─ offscreen.html
-   │  ├─ index.ts             # job queue: fetch tracks (HLS / DASH) → mux → save
+   │  ├─ index.ts             # job queue: fetch (tracks → mux, or a direct file) → save
    │  ├─ fetcher.ts           # fetch with retry/backoff + byte ranges
    │  ├─ decrypt.ts           # AES-128-CBC (Web Crypto) + IV derivation
    │  ├─ ffmpeg.ts            # muxToMp4: one remux in a fresh worker
    │  └─ mux-worker.ts        # ffmpeg.wasm reading/writing the job's files
+   ├─ testing/
+   │  └─ fakeBrowser.ts       # in-memory chrome + OPFS, for unit tests only
    └─ sidepanel/
       ├─ index.html
       ├─ main.tsx
       ├─ App.tsx              # layout: header, Downloads section, Detected list
       ├─ useDetections.ts     # active tab + its live detection list
-      ├─ useJobs.ts           # download jobs (stored records + the panel's own); direct files
+      ├─ useJobs.ts           # download jobs (stored records + the panel's own)
       ├─ usePendingClear.ts   # "clear list" with undo
       ├─ StreamRow.tsx        # row: name, quality, download, progress, errors
       ├─ format.ts            # row text: durations, sizes, job status, error messages
+      ├─ plan.ts              # saved file name + the job to send for a detection
       ├─ Thumb.tsx            # poster frame + preview on hover / click / keyboard
       ├─ HoverPreview.tsx     # the mini-player (hls.js / native)
       ├─ DebugPanel.tsx       # dev-mode inspector: probe + manifest viewer
@@ -225,24 +233,22 @@ To test the AES-128 path, append your own encrypted VOD URL:
 
 ### Unit tests
 
-Pure logic is unit-tested with **vitest** (`pnpm test run`) — 46 tests across
-7 files:
+Unit tests run on **vitest** (`pnpm test run`). Each `*.test.ts` sits beside its
+module; `src/testing/fakeBrowser.ts` is the in-memory `chrome` + OPFS they share.
 
-- **HLS parser** (`m3u8.test.ts`, 13) — master/media classification, variant
-  sorting + URL resolution, duration summation, ENDLIST (VOD/live), AES-128 vs
-  SAMPLE-AES classification, per-segment keys (rotation, `METHOD=NONE`, encrypted
-  `#EXT-X-MAP`), and CMAF single-file byte-range segments (`#EXT-X-BYTERANGE`).
-- **DASH MPD parser** (`mpd.test.ts`, 10) — ISO-8601 duration, video/audio
-  representation classification + sorting, `BaseURL` resolution, `SegmentTemplate`
-  (`$Number$`/`$RepresentationID$`/`%0Nd`) and `SegmentTimeline` (incl. `r=-1`),
-  live / `ContentProtection` / multi-period flagged unsupported.
-- **Decryption** (`decrypt.test.ts`, 5) — AES-128-CBC round-trip and IV
-  derivation (explicit IV + sequence-number default).
-- **Detection store** (`store.test.ts`, 7) — atomic, serialized writes.
-- **Fetch helpers** (`fetcher.test.ts`, 2; `sidepanel/fetch.test.ts`, 6) —
-  byte ranges (incl. servers that ignore `Range`), byte caps, probing without
-  downloading the body.
-- **Thumbnail cache** (`thumbnail-cache.test.ts`, 3).
+- **Parsers** (`m3u8.test.ts`, `mpd.test.ts`) — HLS master/media playlists,
+  keys, byte ranges and VOD/live; DASH representations, segment URLs and the
+  unsupported cases.
+- **Decryption** (`decrypt.test.ts`) — AES-128-CBC and IV derivation.
+- **Service worker** (`classify.test.ts`, `store.test.ts`, `jobs.test.ts`,
+  `lifecycle.test.ts`) — detection and de-duplication, atomic storage writes,
+  job records, and a job from start to release.
+- **Requests** (`request.test.ts`, `fetcher.test.ts`, `sidepanel/fetch.test.ts`)
+  — `Referer` rules, where `Authorization` is sent, byte ranges, byte caps and
+  probing.
+- **Side panel** (`jobState.test.ts`, `plan.test.ts`, `format.test.ts`,
+  `thumbnail-cache.test.ts`) — job overlay, file names and jobs, row text,
+  thumbnail eviction.
 
 ### End-to-end test
 
@@ -257,12 +263,14 @@ Chrome (`CHROME_PATH` overrides the lookup) and `ffmpeg` + `ffprobe` on PATH.
 | `hls-aes` | AES-128 with key rotation, explicit + sequence-number IVs |
 | `hls-fmp4` | fMP4 with demuxed audio; renaming the file |
 | `dash` | `SegmentTemplate` + `SegmentTimeline`, video + audio muxed |
-| `file` | direct `.mp4` (fetched by the side panel) |
+| `file` | direct `.mp4` |
 | `hotlink-hls`, `hotlink-file` | server answers 403 without the page's `Referer` |
+| `file-panel-close` | a direct file lands although the panel is closed mid-download |
 | `paused` | pausing detection survives a service-worker restart |
 | `broken` | a segment 404s mid-job: the error sticks and the queued job still runs |
 | `cancel-early` | cancelling before the offscreen document exists |
 | `crash` | the offscreen document dies mid-job: the panel reports it, a retry works |
+| `sw-stop` | the service worker is stopped mid-job: the job still ends right |
 | `panel-close` | the panel goes away mid-thumbnail without leaving a `Referer` rule |
 | `reopen` | the panel is reopened mid-job, on another page: the job is listed, can be cancelled, and ends right with the panel closed |
 | `clear-undo` | "clear list" hides rows until its undo window closes: undo keeps them, expiry dismisses them |
@@ -281,8 +289,6 @@ about 4× the stream's size in free disk:
   storage) before Chrome copies it into Downloads, so it needs about twice the
   video's size free. Memory stays small: Chrome peaked at 4.4 GiB in all
   for an 8.8 GB download, where holding it in memory had needed over 8 GiB.
-- **Direct files need the side panel open** until they finish downloading (the
-  panel fetches them itself, to send the page's `Referer`).
 - **MP4 index at the end:** the saved MP4 has its index (`moov`) after the
   media. Every player handles that for a local file; to stream it from a web
   server, run `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4`.
@@ -295,8 +301,8 @@ about 4× the stream's size in free disk:
   `Referer` (a forbidden `fetch` header) on our own detection **and** download
   fetches so hotlink-protected CDNs don't return a 403. Both are review-sensitive
   for store submission.
-- **ffmpeg cold load:** the ~32 MB core loads lazily on the first download; the
-  UI shows a “preparing” state.
+- **ffmpeg load:** every remux loads the ~32 MB core into a fresh worker, as
+  part of the “Converting to MP4” step.
 
 ---
 

@@ -1,6 +1,6 @@
 import Hls from 'hls.js';
 import { buildSegmentUrls, parseMpd } from '../shared/mpd';
-import { hostFilter, refererFor, withRefererRule } from '../shared/request';
+import { hlsXhrSetup, pageFetch, withRefererRule } from '../shared/request';
 import type { Detection } from '../shared/types';
 import { fetchBlob } from './fetch';
 import { getCachedThumb, setCachedThumb } from './thumbnail-cache';
@@ -84,14 +84,10 @@ function captureFrame(attach: (capture: Capture) => () => void): Promise<string>
 }
 
 /** HLS: hls.js feeds MSE, so the frame stays same-origin. */
-function hlsThumbnail(playlistUrl: string): Promise<string> {
+function hlsThumbnail(det: Detection, playlistUrl: string): Promise<string> {
   return captureFrame(({ video, seek, fail }) => {
     if (!Hls.isSupported()) throw new Error('HLS not supported');
-    const hls = new Hls({
-      xhrSetup: (xhr) => {
-        xhr.withCredentials = true;
-      },
-    });
+    const hls = new Hls({ xhrSetup: hlsXhrSetup(det) });
     hls.on(Hls.Events.ERROR, (_e, data) => {
       if (data.fatal) fail(new Error(`hls: ${data.details}`));
     });
@@ -107,7 +103,7 @@ function hlsThumbnail(playlistUrl: string): Promise<string> {
 
 /** Direct file: play the start of it from a blob: URL. */
 async function fileThumbnail(det: Detection): Promise<string> {
-  const blob = await fetchBlob(det.manifestUrl, refererFor(det), FILE_THUMB_BYTES);
+  const blob = await fetchBlob(det.manifestUrl, det, FILE_THUMB_BYTES);
   return captureFrame(({ video, seek }) => {
     const url = URL.createObjectURL(blob);
     video.preload = 'metadata';
@@ -123,7 +119,7 @@ async function fileThumbnail(det: Detection): Promise<string> {
  * unsupported codec or a CORS-less segment CDN rejects.
  */
 async function dashThumbnail(det: Detection): Promise<string> {
-  const mpdRes = await fetch(det.manifestUrl, { credentials: 'include' });
+  const mpdRes = await pageFetch(det.manifestUrl, det);
   if (!mpdRes.ok) throw new Error(`mpd HTTP ${mpdRes.status}`);
   const mpd = parseMpd(await mpdRes.text(), det.manifestUrl);
   const rep = mpd.video[mpd.video.length - 1]; // smallest = fastest to fetch
@@ -137,7 +133,7 @@ async function dashThumbnail(det: Detection): Promise<string> {
   if (!mediaUrls.length) throw new Error('no segments');
   const parts: ArrayBuffer[] = [];
   for (const url of [...(initUrl ? [initUrl] : []), mediaUrls[0]]) {
-    const res = await fetch(url, { credentials: 'include' });
+    const res = await pageFetch(url, det);
     if (!res.ok) throw new Error(`segment HTTP ${res.status}`);
     parts.push(await res.arrayBuffer());
   }
@@ -180,14 +176,14 @@ function generate(det: Detection): Promise<string> {
   // their Referer rule covers the manifest's whole host — where most CDNs
   // serve the segments from too.
   const onHost = (fn: () => Promise<string>): Promise<string> =>
-    withRefererRule(hostFilter(det.manifestUrl), refererFor(det), fn);
+    withRefererRule(det.manifestUrl, 'host', det, fn);
   switch (det.kind) {
     case 'file':
       return fileThumbnail(det);
     case 'dash':
       return onHost(() => dashThumbnail(det));
     default:
-      return onHost(() => hlsThumbnail(det.variants[0]?.url ?? det.manifestUrl));
+      return onHost(() => hlsThumbnail(det, det.variants[0]?.url ?? det.manifestUrl));
   }
 }
 

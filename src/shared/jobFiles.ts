@@ -1,8 +1,9 @@
 // Download jobs stage their files on disk, in the extension's Origin Private
 // File System (OPFS), never in memory: jobs/<jobId>/ holds the fetched tracks
 // while the job runs, then out.mp4 until Chrome's download manager has copied
-// it into the Downloads folder. The service worker deletes a job's directory
-// when the job fails or its download ends, and everything at browser startup.
+// it into the Downloads folder (a direct file is just file.<ext>). The service
+// worker deletes a job's directory when the job fails or its download ends,
+// and everything at browser startup.
 
 const JOBS = 'jobs';
 

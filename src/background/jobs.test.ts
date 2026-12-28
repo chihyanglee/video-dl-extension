@@ -1,18 +1,20 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import type { Detection, JobPhase, JobProgress } from '../shared/types';
-import { clearJobs, createJob, isSaved, markQueued, recordProgress, renameJob, withProgress } from './jobs';
+import { installFakeBrowser } from '../testing/fakeBrowser';
+import type { Detection, JobPhase, JobProgress, JobRecord } from '../shared/types';
+import {
+  clearJobs,
+  createJob,
+  isDeadWithoutOffscreen,
+  markQueued,
+  recordProgress,
+  renameJob,
+  withProgress,
+} from './jobs';
 
 let data: Record<string, any>;
 
 beforeEach(() => {
-  data = {};
-  (globalThis as any).chrome = {
-    storage: { session: {
-      get: async (k: string | null) => (k === null ? { ...data } : { [k]: data[k] }),
-      set: async (obj: Record<string, unknown>) => { Object.assign(data, obj); },
-      remove: async (k: string) => { delete data[k]; },
-    } },
-  };
+  data = installFakeBrowser().session;
 });
 
 const det = (id: string): Detection => ({
@@ -34,6 +36,12 @@ describe('withProgress', () => {
     expect(withProgress(at, progress('segments', { percent: 10, fetched: 2 }))).toBeUndefined();
   });
 
+  it('counts a changed byte count as movement (a file of unknown size)', () => {
+    const at = record(progress('saving', { percent: 0, received: 1000 }));
+    expect(withProgress(at, progress('saving', { percent: 0, received: 2000 }))?.progress.received).toBe(2000);
+    expect(withProgress(at, progress('saving', { percent: 0, received: 1000 }))).toBeUndefined();
+  });
+
   it('ignores another job and a missing record', () => {
     expect(withProgress(record(progress('remux')), progress('done', { jobId: 'old' }))).toBeUndefined();
     expect(withProgress(undefined, progress('done'))).toBeUndefined();
@@ -43,6 +51,30 @@ describe('withProgress', () => {
     const done = record(progress('done', { percent: 100 }));
     expect(withProgress(done, progress('segments', { percent: 50 }))).toBeUndefined();
     expect(withProgress(done, progress('error'))).toBeUndefined();
+  });
+});
+
+describe('isDeadWithoutOffscreen', () => {
+  const record = (phase: JobPhase): JobRecord => ({
+    detection: det('a'),
+    progress: progress(phase),
+    startedAt: 1_000,
+  });
+
+  it('never fails a finished job', () => {
+    for (const phase of ['done', 'error', 'cancelled'] as const) {
+      expect(isDeadWithoutOffscreen(record(phase), 1e9)).toBe(false);
+    }
+  });
+
+  it('fails a job the offscreen document had', () => {
+    expect(isDeadWithoutOffscreen(record('queued'), 1_000)).toBe(true);
+    expect(isDeadWithoutOffscreen(record('remux'), 1_000)).toBe(true);
+  });
+
+  it('gives a start 20 s', () => {
+    expect(isDeadWithoutOffscreen(record('preparing'), 21_000)).toBe(false);
+    expect(isDeadWithoutOffscreen(record('preparing'), 21_001)).toBe(true);
   });
 });
 
@@ -69,18 +101,18 @@ describe('job records', () => {
     expect(data['job:a'].detection.customName).toBe('x');
   });
 
-  it('still counts a job as saved after a late failure report', async () => {
+  it('says which phase the job ended up in', async () => {
+    expect(await recordProgress(progress('done'))).toBeUndefined();
     await createJob(det('a'), 'j1');
-    expect(await isSaved('a', 'j1')).toBe(false);
-    // Queued together: the answer comes after the writes ahead of it.
-    const [, , saved] = await Promise.all([
+    // Queued together: each answer comes after the writes ahead of it.
+    const answers = await Promise.all([
+      recordProgress(progress('remux')),
       recordProgress(progress('done')),
-      recordProgress(progress('error', { error: 'watchdog' })),
-      isSaved('a', 'j1'),
+      recordProgress(progress('error', { error: 'late' })),
+      recordProgress(progress('error', { jobId: 'older-job' })),
     ]);
-    expect(saved).toBe(true);
+    expect(answers).toEqual(['remux', 'done', 'done', undefined]);
     expect(phase()).toBe('done');
-    expect(await isSaved('a', 'older-job')).toBe(false);
   });
 
   it('clears finished jobs only', async () => {

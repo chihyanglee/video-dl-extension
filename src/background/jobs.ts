@@ -1,10 +1,16 @@
 import { detectionIdOfJobKey, jobKey } from '../shared/storage';
-import { isTerminal, type Detection, type JobProgress, type JobRecord, type StreamId } from '../shared/types';
+import {
+  isTerminal,
+  type Detection,
+  type JobPhase,
+  type JobProgress,
+  type JobRecord,
+  type StreamId,
+} from '../shared/types';
 
-// HLS/DASH job records in chrome.storage.session, one key per detection: a
+// Download job records in chrome.storage.session, one key per detection: a
 // download outlives the side panel that started it. Like store.ts, this module
-// is the only writer and a write is the change notification. (Direct-file jobs
-// run in the panel, die with it, and are never stored.)
+// is the only writer and a write is the change notification.
 
 async function getJob(detectionId: StreamId): Promise<JobRecord | undefined> {
   const key = jobKey(detectionId);
@@ -39,12 +45,13 @@ export function mutateJob(
 export function withProgress(record: JobRecord | undefined, progress: JobProgress): JobRecord | undefined {
   // Gone, or replaced by a newer job for the same stream.
   if (!record || record.progress.jobId !== progress.jobId) return undefined;
-  const { phase, percent } = record.progress;
-  // The first end wins: a late segment, or the panel's watchdog acting on a
-  // record it read just before the job's "done", must not undo it.
+  const { phase, percent, received } = record.progress;
+  // The first end wins: a late segment, or a dead-job check that overlapped the
+  // job's "done", must not undo it.
   if (isTerminal(phase)) return undefined;
-  // Spare a write per segment when nothing visible moved.
-  if (phase === progress.phase && percent === progress.percent) return undefined;
+  // Spare a write per segment when nothing visible moved. (A file of unknown
+  // size moves only in `received`.)
+  if (phase === progress.phase && percent === progress.percent && received === progress.received) return undefined;
   return { ...record, progress };
 }
 
@@ -54,18 +61,47 @@ export function createJob(detection: Detection, jobId: string): Promise<void> {
   return mutateJob(detection.id, () => ({ detection, progress, startedAt: Date.now() }));
 }
 
-export function recordProgress(progress: JobProgress): Promise<void> {
-  return mutateJob(progress.detectionId, (record) => withProgress(record, progress));
+/** Apply `progress`; resolves with the phase then on record for that job
+ *  (undefined when there is no record of it). */
+export async function recordProgress(progress: JobProgress): Promise<JobPhase | undefined> {
+  let phase: JobPhase | undefined;
+  await mutateJob(progress.detectionId, (record) => {
+    const next = withProgress(record, progress);
+    const now = next ?? record;
+    if (now?.progress.jobId === progress.jobId) phase = now.progress.phase;
+    return next;
+  });
+  return phase;
 }
 
-/** Whether this job is recorded as saved. Read in turn, after the writes already queued. */
-export async function isSaved(detectionId: StreamId, jobId: string): Promise<boolean> {
-  let saved = false;
+/** How long a start may sit in "preparing" before no offscreen document means it died. */
+const PREPARING_TIMEOUT_MS = 20_000;
+
+/** Whether, with no offscreen document around, this job can no longer end by itself. */
+export function isDeadWithoutOffscreen({ progress, startedAt }: JobRecord, now: number): boolean {
+  if (isTerminal(progress.phase)) return false;
+  // Still starting: the document may not exist yet. A service worker that died
+  // mid-start would leave it "preparing" for good, hence the limit.
+  return progress.phase !== 'preparing' || now - startedAt > PREPARING_TIMEOUT_MS;
+}
+
+/**
+ * With no offscreen document: end the job as failed if it was dead as `seen`
+ * (read before the document was looked for) and still is. Resolves with the
+ * progress written, if any.
+ */
+export async function failIfDead(seen: JobRecord, error: string): Promise<JobProgress | undefined> {
+  const { jobId, detectionId } = seen.progress;
+  const progress: JobProgress = { jobId, detectionId, phase: 'error', error };
+  let failed: JobProgress | undefined;
   await mutateJob(detectionId, (record) => {
-    saved = record?.progress.jobId === jobId && record.progress.phase === 'done';
-    return undefined;
+    const now = Date.now();
+    if (!record || !isDeadWithoutOffscreen(seen, now) || !isDeadWithoutOffscreen(record, now)) return undefined;
+    const next = withProgress(record, progress); // not a newer job's
+    failed = next?.progress;
+    return next;
   });
-  return saved;
+  return failed;
 }
 
 /** The offscreen document took the job. Its first progress may have got here first. */
@@ -80,6 +116,13 @@ export function markQueued(detectionId: StreamId, jobId: string): Promise<void> 
 export function renameJob(detectionId: StreamId, customName: string): Promise<void> {
   return mutateJob(detectionId, (record) =>
     record ? { ...record, detection: { ...record.detection, customName } } : undefined,
+  );
+}
+
+export async function getJobs(): Promise<JobRecord[]> {
+  const all = await chrome.storage.session.get(null);
+  return Object.entries(all).flatMap(([key, record]) =>
+    detectionIdOfJobKey(key) === undefined ? [] : [record as JobRecord],
   );
 }
 

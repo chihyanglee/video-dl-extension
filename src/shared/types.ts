@@ -8,6 +8,8 @@ export interface CapturedHeaders {
   origin?: string;
   userAgent?: string;
   authorization?: string;
+  /** The origin the page sent `authorization` to: the only one it is replayed to. */
+  authorizationOrigin?: string;
 }
 
 export interface Variant {
@@ -44,11 +46,12 @@ export interface Detection {
   audioUrl?: string;
 }
 
-// What to download, per source type. Files are handled outside the offscreen
-// pipeline (fetched by the side panel), so only HLS + DASH appear here.
+// What to download, per source type. All of them run in the offscreen document;
+// only HLS + DASH go through ffmpeg.
 export type JobSource =
   | { type: 'hls'; mediaPlaylistUrl: string; audioPlaylistUrl?: string }
-  | { type: 'dash'; mpdUrl: string; videoRepId: string };
+  | { type: 'dash'; mpdUrl: string; videoRepId: string }
+  | { type: 'file'; url: string };
 
 export interface DownloadJob {
   jobId: string;
@@ -60,7 +63,7 @@ export interface DownloadJob {
 
 export type JobPhase =
   | 'preparing' // sent to the service worker, not yet accepted by the offscreen document
-  | 'queued' // accepted by the offscreen document, waiting for its turn (side panel only)
+  | 'queued' // handed to the offscreen document, waiting for its turn
   | 'manifest'
   | 'key'
   | 'segments'
@@ -87,7 +90,7 @@ export interface JobProgress {
   error?: string;
 }
 
-/** An HLS/DASH job as the service worker records it (background/jobs.ts). */
+/** A job as the service worker records it (background/jobs.ts). */
 export interface JobRecord {
   detection: Detection; // as it was when the download started
   progress: JobProgress;

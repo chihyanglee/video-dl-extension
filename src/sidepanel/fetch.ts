@@ -1,14 +1,13 @@
-import { withRefererRule } from '../shared/request';
+import { pageFetch, withRefererRule, type PageAccess } from '../shared/request';
 
-// The side panel's own requests for a page's media. Each runs inside a Referer
-// rule (shared/request.ts) so hotlink-protected CDNs answer; cookies ride on
-// credentials:'include'.
+// The side panel's own requests for a page's media, each made the way the page
+// did (shared/request.ts) so hotlink-protected CDNs answer.
 
 /** GET the first `maxBytes` (about: asked for with Range, and enforced) of
  *  `url` into a Blob. */
-export function fetchBlob(url: string, referer: string | undefined, maxBytes: number): Promise<Blob> {
-  return withRefererRule(url, referer, async () => {
-    const res = await fetch(url, { credentials: 'include', headers: { Range: `bytes=0-${maxBytes - 1}` } });
+export function fetchBlob(url: string, access: PageAccess, maxBytes: number): Promise<Blob> {
+  return withRefererRule(url, 'url', access, async () => {
+    const res = await pageFetch(url, access, { headers: { Range: `bytes=0-${maxBytes - 1}` } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const type = res.headers.get('content-type') ?? 'application/octet-stream';
     if (!res.body) return res.blob(); // no stream available; can't cap
@@ -40,10 +39,10 @@ export interface ProbeResult {
  * token). With `textBytes`, also returns that much of the body as text. The
  * rest of the body is never downloaded — it may be a whole video file.
  */
-export async function probe(url: string, referer?: string, textBytes = 0): Promise<ProbeResult> {
+export async function probe(url: string, access: PageAccess, textBytes = 0): Promise<ProbeResult> {
   try {
-    return await withRefererRule(url, referer, async () => {
-      const res = await fetch(url, { credentials: 'include' });
+    return await withRefererRule(url, 'url', access, async () => {
+      const res = await pageFetch(url, access);
       const result: ProbeResult = { status: res.status, contentType: res.headers.get('content-type') ?? '' };
       const reader = res.body?.getReader();
       if (reader && textBytes > 0) {

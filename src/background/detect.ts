@@ -43,7 +43,7 @@ function looksLikeDashUrl(url: string): boolean {
 const pendingHeaders = new Map<string, CapturedHeaders>();
 const MAX_PENDING = 500;
 
-function rememberHeaders(requestId: string, arr: chrome.webRequest.HttpHeader[] | undefined): void {
+function rememberHeaders(requestId: string, url: string, arr: chrome.webRequest.HttpHeader[] | undefined): void {
   const h: CapturedHeaders = {};
   for (const { name, value } of arr ?? []) {
     if (!value) continue;
@@ -51,7 +51,10 @@ function rememberHeaders(requestId: string, arr: chrome.webRequest.HttpHeader[] 
     if (n === 'referer') h.referer = value;
     else if (n === 'origin') h.origin = value;
     else if (n === 'user-agent') h.userAgent = value;
-    else if (n === 'authorization') h.authorization = value;
+    else if (n === 'authorization') {
+      h.authorization = value;
+      h.authorizationOrigin = new URL(url).origin;
+    }
   }
   pendingHeaders.set(requestId, h);
   if (pendingHeaders.size > MAX_PENDING) {
@@ -89,7 +92,7 @@ export function registerDetection(): void {
   chrome.webRequest.onBeforeSendHeaders.addListener(
     (details) => {
       if (details.tabId < 0) return; // not a tab (e.g. our own fetch)
-      rememberHeaders(details.requestId, details.requestHeaders);
+      rememberHeaders(details.requestId, details.url, details.requestHeaders);
     },
     { urls: ['<all_urls>'] },
     ['requestHeaders', 'extraHeaders'],

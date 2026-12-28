@@ -1,425 +1,158 @@
-# Video DL Extension — MVP Spec
+# Video DL Extension — Spec
 
-A Chrome (MV3) extension that detects non-DRM HLS video streams on any page, shows
-them in a side panel with thumbnails + hover preview, and downloads a selected
-stream as a clean `.mp4` using **ffmpeg.wasm** — entirely in-browser, no companion
-app. This is the architecture model of Video DownloadHelper **v10** (which retired
-its native companion app in Dec 2025).
+The source of truth for what the extension does and deliberately doesn't do, how
+it behaves when things fail, and its known limits. Architecture and the rules
+for changing the code: [`CLAUDE.md`](./CLAUDE.md). Build, usage and the file
+tree: [`README.md`](./README.md). Types: `src/shared/types.ts`.
 
 ---
 
 ## 1. Goal & Non-Goals
 
-### Goal
-Pure-extension HLS downloader. Vertical-slice smoke test that defines "done" for MVP:
+A Chrome (MV3) extension that detects video on any page (non-DRM HLS and DASH
+streams, and direct video files), lists it in a side panel where the user picks
+a quality, and saves it to the Downloads folder as a playable file. HLS and DASH
+are remuxed to `.mp4` with ffmpeg.wasm, in the browser.
 
-> On a page playing a **non-DRM HLS (VOD)** stream, the extension detects it,
-> lists it in the side panel with a thumbnail, lets the user pick a quality, and
-> downloads it as a playable `.mp4` in the Downloads folder.
-
-### Non-Goals (explicitly out of MVP)
-- **No native companion app.** Pure extension + ffmpeg.wasm. Accept browser
-  memory limits and Downloads-folder-only output.
-- **No YouTube.** Out of scope (DASH cipher arms race + ToS).
-- **No DRM.** SAMPLE-AES, Widevine, FairPlay → detected but flagged unsupported.
-- **No live streams.** No `#EXT-X-ENDLIST` → flagged unsupported.
-- **No re-encoding/format conversion.** Remux only (`-c copy`).
-- **No MSE/blob reassembly** beyond HLS/DASH.
+Non-goals:
+- **No native companion app.** Output goes to the Downloads folder only.
+- **No YouTube** (a signature-cipher arms race, and against its ToS).
+- **No DRM.**
+- **No live streams.**
+- **No re-encoding or format conversion.** Remux only (`-c copy`).
+- **No reassembly of MSE or `blob:` video** other than through HLS or DASH
+  manifests.
 
 ---
 
-## 1b. Phase 2 Scope (current)
+## 2. Scope
 
-Phase 1 (HLS) is implemented. Phase 2 adds two source types:
+A stream that is found but can't be downloaded is listed with the reason and no
+download button, never partly downloaded (one gap: §5).
 
-### Direct files (`.mp4`, `.webm`, `.mov`, `.m4v`, `.ogv`)
-- **Detect** via `webRequest.onHeadersReceived` where `details.type === 'media'`
-  (genuine `<video>/<audio>` playback) and response `Content-Type` is `video/*`
-  (excluding HLS/DASH manifest types). The `type === 'media'` filter is what
-  separates a standalone file from HLS/DASH segments (fetched as
-  `xmlhttprequest` via MSE), avoiding segment noise.
-- Skip segment-like extensions (`.ts`, `.m4s`).
-- **Download** with `chrome.downloads.download({ url })`, **no ffmpeg, no
-  offscreen**: Chrome's download manager streams the file to disk (any size)
-  and sends the browser's cookies. It does not send the page's `Referer`,
-  which hotlink-protected CDNs require, so a `declarativeNetRequest` rule
-  (§2.3) adds it for the download's lifetime. The side panel polls the
-  download for progress. Size from `Content-Length` (or the total in
-  `Content-Range`).
-- A direct-file `Detection` has `kind: 'file'`, a single variant, `encryption:
-  'none'`, `supported: true`.
+### HLS
+- **VOD only**: a media playlist without `#EXT-X-ENDLIST` is live.
+- Master and media playlists; MPEG-TS and fMP4/CMAF segments (`#EXT-X-MAP`,
+  `#EXT-X-BYTERANGE`).
+- **AES-128**, including key rotation. Any other encryption method is DRM.
+- **Demuxed audio** (`#EXT-X-MEDIA:TYPE=AUDIO`): the variant's audio group, its
+  `DEFAULT=YES` rendition if it has one, is muxed into the video. A playlist
+  recognised as audio-only (`/aud/` or `/mp4a/` in its URL) gets no row of its
+  own.
+- **One video, one row.** The playlists of a listed master get no rows of their
+  own. X/Twitter pages often request renditions without the master, so all
+  playlists sharing an `amplify_video/<id>` or `tweet_video/<id>` form one row:
+  the video renditions are its qualities, and the audio rendition, once the page
+  has requested it, is muxed in. The row can't be downloaded before a video
+  rendition is seen. A master, when seen, replaces them.
 
-### DASH (`.mpd`) — static (VOD) only
-- **Detect** via `Content-Type: application/dash+xml` or `.mpd` URL.
-- **Parse** the MPD: video + audio `AdaptationSet`s, `Representation`s
-  (bandwidth, resolution, codecs), `BaseURL`, and `SegmentTemplate` with
-  `$Number$` (with `SegmentTimeline` or `@duration`-based numbering) and
-  `$RepresentationID$`. Init segment from `initialization` template.
-- **Supported subset:** `type="static"`, `SegmentTemplate` numbering. `SegmentBase`
-  (byte-range single file) and `SegmentList` are out of phase 2; flagged
-  unsupported. `type="dynamic"` (live) flagged unsupported.
-- **Download** (offscreen): pick the chosen video Representation + the best audio
-  Representation, fetch init+media segments for each, concat each track, then
-  **ffmpeg mux**: `ffmpeg -i video -i audio -c copy out.mp4`.
-- A DASH `Detection` has `kind: 'dash'`; `variants` = video Representations.
+### DASH (`.mpd`)
+- **Static, single-period** MPDs with `SegmentTemplate` addressing: `$Number$`
+  with `SegmentTimeline` or `@duration`, or `$Time$` with `SegmentTimeline`.
+- The chosen video representation is muxed with the highest-bandwidth audio one.
+- Unsupported and flagged: live (`type="dynamic"`), multi-period,
+  `ContentProtection` (DRM), and video addressed by `SegmentBase` or
+  `SegmentList`.
+- A still thumbnail, best effort, but no hover preview.
 
-### HLS with alternate (demuxed) audio
-- Some providers (e.g. X/Twitter `amplify_video`) serve **demuxed** HLS: the
-  master lists video-only `#EXT-X-STREAM-INF` variants plus a separate audio
-  rendition group via `#EXT-X-MEDIA:TYPE=AUDIO`. The video media playlists carry
-  **no audio**; audio lives in its own media playlist.
-- **Parse** the master's `#EXT-X-MEDIA:TYPE=AUDIO` renditions and map each video
-  variant to its audio group (`AUDIO="<group-id>"`, preferring `DEFAULT=YES`).
-  Each `Variant` carries the resolved `audioUrl` when audio is demuxed.
-- **Download** (offscreen): when a variant has `audioUrl`, build the video track
-  and audio track from their separate media playlists, then **ffmpeg mux**
-  (`-c copy`) exactly like DASH. When audio is muxed into the video segments
-  (no `audioUrl`), use the single-track remux path.
-- **Dedup / grouping**: all playlists sharing a video id (`amplify_video/<id>` or
-  `tweet_video/<id>`) collapse into **one** detection. If a master is observed it's
-  authoritative (its variants + audio groups). If not — common on the X timeline,
-  which fetches renditions directly — the detection is **synthesized** from the
-  loose sub-playlists: video renditions become quality variants (resolution parsed
-  from the URL) and the audio playlist is stored as the group's muxable audio. So
-  one X video = one row with a quality picker, never one row per rendition, and it
-  still downloads with sound.
+### Direct files (`.mp4`, `.webm`, `.mov`, `.m4v`, `.ogv`, `.ogg`)
+- Detected from a `<video>` / `<audio>` element's own load (request type
+  `media`) with one of these extensions or a video `Content-Type`. The request
+  type is what keeps HLS/DASH segments, which players fetch by script, out of
+  the list; segment extensions (`.ts`, `.m4s`, …) are skipped too.
+- Saved as they are, with no ffmpeg.
 
-### Out of phase 2 (still deferred)
-- Native companion app.
-- DASH `SegmentBase`/`SegmentList`, live DASH, multi-period MPDs (each is
-  detected and flagged unsupported, never partially downloaded).
+### The list
+Removing a row, or clearing the list, never touches saved files. A removed video
+is listed again only if the page requests it again.
 
----
+### Requesting a page's media
+Every request the extension makes for a page's media (detection, download,
+thumbnail, preview) is made the way the page made it (`src/shared/request.ts`):
+- the browser's **cookies**;
+- the page's captured **`Authorization`**, only to the origin the page sent it
+  to, so a CDN that serves segments or keys is never handed the page's token (a
+  direct file's preview is a `<video>`, which can't send it);
+- **`Referer`**: the captured one, else the page URL. `fetch` can't set it, so a
+  `declarativeNetRequest` session rule does, limited to the extension's own
+  requests;
+- `Origin` and `User-Agent` are not replayed.
 
-## 2. Architecture
+### Permissions
 
-Three execution contexts (MV3), each with a single responsibility:
-
-```
-┌─────────────────────┐     detection      ┌──────────────────────────┐
-│  Service Worker      │  webRequest watch  │  Page network traffic     │
-│  (background)        │◄───────────────────│  (.m3u8 + content-type)   │
-│                      │                    └──────────────────────────┘
-│  - detect .m3u8      │
-│  - capture headers   │   chrome.storage.session (detections + headers)
-│  - per-tab state     │◄──────────────────────────┐
-│  - badge count       │                            │
-│  - dispatch jobs     │                            │
-└─────────┬───────────┘                             │
-          │ start job (job spec)                    │ read detections
-          ▼                                         │
-┌─────────────────────┐                   ┌─────────┴────────────────┐
-│  Offscreen Document  │   progress msgs   │  Side Panel (React)       │
-│  (download worker)   │──────────────────▶│  - detected stream list   │
-│                      │                   │  - lazy thumbnails (cached)│
-│  - fetch manifest    │                   │  - hover preview (hls.js)  │
-│  - fetch segments    │                   │  - quality dropdown        │
-│  - fetch AES key     │                   │  - download button         │
-│  - ffmpeg.wasm remux │                   │  - progress bars           │
-│  - chrome.downloads  │                   └──────────────────────────┘
-└─────────────────────┘
-```
-
-### 2.1 Service Worker (`src/background/`)
-- **Detection**: `chrome.webRequest.onSendHeaders` (observational; MV3-legal) +
-  `onHeadersReceived` to read response `Content-Type`. Match HLS by:
-  - URL path ends in `.m3u8` (with/without query), **or**
-  - response `Content-Type` ∈ {`application/vnd.apple.mpegurl`, `application/x-mpegurl`, `audio/mpegurl`}.
-- **Header capture**: at detection, stash the request headers needed for later
-  download (`Referer`, `Origin`, `User-Agent`, `Cookie` via `chrome.cookies` API,
-  and any `Authorization`). Store alongside the detection.
-- **State**: detections keyed by `tabId` in `chrome.storage.session` (survives SW
-  restart; cleared on tab close / navigation). Each detection has a stable id
-  (hash of manifest URL). The SW is the **only writer**, and every write is one
-  serialized read-modify-write. Readers (side panel, badge) watch
-  `storage.onChanged`; there is no "detections changed" message.
-- **Badge**: per-tab count of supported detections, derived from that same
-  storage change.
-- **Dispatch**: on download request from side panel, install the job's `Referer`
-  rule, create the offscreen document (if absent) and send it the **job spec**,
-  resending until the document acknowledges it.
-- **Job records**: the SW is the only writer of `job:<detectionId>`
-  (`{ detection, progress }`), written like the detections.
-- **No heavy work and no in-memory state in the SW** — Chrome stops it after
-  ~30 s idle even while a download runs. It only detects, stores, routes; the
-  offscreen document owns the job queue and closes itself when the queue is
-  empty.
-
-### 2.2 Offscreen Document (`src/offscreen/`)
-Created via `chrome.offscreen.createDocument` with reason `WORKERS` (+ `BLOBS`).
-Hosts the whole download pipeline because the SW would be killed mid-job (~30s
-idle limit) and lacks DOM/stable Workers.
-
-Pipeline per job:
-1. **Fetch master/media playlist** (privileged extension fetch → bypasses page
-   CORS; replays captured headers).
-2. If master → already resolved to chosen variant URL by side panel; fetch that
-   media playlist.
-3. **Parse media playlist**: segment URIs, `#EXT-X-MAP` (init segment for fMP4),
-   `#EXT-X-KEY` (AES-128 method/URI/IV), `#EXTINF` durations, and
-   `#EXT-X-BYTERANGE` (CMAF single-file playlists where every segment is a
-   sub-range of one `.m4s`; implicit offsets continue from the prior range). The
-   fetcher issues `Range` requests for ranged segments.
-4. **Guard**: no `#EXT-X-ENDLIST` → abort as "live, unsupported".
-   `METHOD=SAMPLE-AES` or unknown → abort "DRM, unsupported".
-5. **Fetch AES keys** (if `METHOD=AES-128`) from the key URIs (with headers).
-   Keys can rotate mid-playlist: each segment is decrypted with the
-   `#EXT-X-KEY` in effect for it, and each distinct key is fetched once. An
-   `#EXT-X-MAP` declared after a key is encrypted with that key too.
-6. **Fetch all segments** with bounded concurrency + retry (see §5), decrypt
-   them (Web Crypto), and append them in order to one file per track on disk:
-   `jobs/<jobId>/{input,video,audio}.{ts,mp4}` in the extension's Origin
-   Private File System (OPFS). Memory holds only the segments in flight.
-7. **Remux** in a worker of its own: `ffmpeg -i <track> [-i <track>] -c copy
-   out.mp4` (no re-encode). The tracks are mounted read-only (WORKERFS reads
-   them lazily); `out.mp4` is an Emscripten device whose writes go straight
-   into an OPFS file through a synchronous access handle (worker-only API). No
-   `+faststart`: moving the index to the front would rewrite the whole file.
-   Then the track files are deleted.
-8. **Save**: `URL.createObjectURL(<OPFS out.mp4 File>)` → the SW calls
-   `chrome.downloads.download({ url, filename })`, and deletes the job's
-   directory once that download ends (link kept in `storage.session`).
-9. **Progress**: broadcast `{ jobId, phase, fetched, total, percent }`; the SW
-   records it in `job:<detectionId>` (`storage.session`), which the side panel
-   watches, and on a terminal phase cleans up (rule; job files too, unless the
-   job succeeded).
-10. **Cleanup**: on failure or cancel the SW deletes the job's directory; at
-    browser startup and extension install/update it deletes all of them.
-
-ffmpeg core: **single-threaded** (`@ffmpeg/core`, no `SharedArrayBuffer`) → avoids
-cross-origin-isolation (COOP/COEP) setup. CPU is light because we only remux.
-
-### 2.3 Side Panel (`src/sidepanel/`, React + TS)
-- Mirrors the active tab's detection list from `chrome.storage.session`
-  (initial read + `storage.onChanged`).
-- Renders a row per detection:
-  - **Thumbnail** (lazy, on render, cached in `chrome.storage.local` by manifest id).
-  - **Hover preview**: instantiate hls.js mini-player on `mouseenter`, destroy on
-    `mouseleave`; single live instance at a time.
-  - **Editable filename** (inline input, defaults to page title) persisted to the
-    detection as `customName` (`RENAME_DETECTION`); used as the download filename.
-    Output extension shown beside it (`.mp4`, or the file's own extension).
-  - **Dismiss** button (✕) removes the row from the panel — UI-only, it deletes
-    the detection from `storage.session` (`DISMISS_DETECTION`) and updates the
-    badge; it does **not** touch any already-downloaded file. (A dismissed stream
-    may reappear if the page re-requests its manifest.)
-  - duration, est. size, quality **dropdown** (master variants), **Download** button.
-  - Unsupported (live/DRM) rows greyed with reason badge, no download (still dismissable).
-- **Progress**: live progress bar per active job. HLS/DASH jobs are read from
-  the SW's `job:*` records (each with a snapshot of its detection), so running
-  and finished ones survive closing the panel. Direct-file downloads run in the
-  panel and end with it.
-
-### 2.4 Thumbnail / Preview detail
-- Chrome `<video>` cannot play `.m3u8` natively → **hls.js** drives an off-DOM
-  `<video>` fed via MSE.
-- Because hls.js appends segments through MSE `appendBuffer`, captured frames are
-  **same-origin → canvas not tainted** → `toDataURL()` works (the naive
-  `<video src=segment>` approach would taint and throw).
-- Thumbnail: seek to first keyframe (~0s, fallback ~10%), draw to `<canvas>`,
-  export JPEG dataURL, cache.
-- **Direct files**: a cross-origin `<video crossorigin>` would 403 on hotlink CDNs
-  (no Referer) or taint the canvas (no CORS headers). So the thumbnail fetches the
-  first 16 MiB via `fetchBlob` (host_permissions bypass CORS, DNR sets Referer) and
-  plays from a same-origin `blob:` URL. The hover preview instead installs a
-  lifetime-scoped Referer DNR rule and streams directly (playback needs no CORS, so
-  no full download).
-- **DASH** has no dash.js, but still gets a thumbnail via **manual MSE**: parse the
-  MPD, pick the smallest video Representation (fastest to fetch), fetch its init +
-  first media segment ourselves, `appendBuffer` both into a `SourceBuffer`, seek,
-  and capture. Feeding the bytes through MSE keeps the `<video>` same-origin (a
-  `blob:` `MediaSource` URL) so the canvas isn't tainted — same trick hls.js uses.
-  Best-effort: a cross-origin segment CDN without CORS, or an unsupported codec
-  (`MediaSource.isTypeSupported`), falls back to the placeholder. No hover preview
-  for DASH still (that would need a full player).
+| Permission | Why |
+|---|---|
+| `<all_urls>` (host) | observe and fetch media on any site |
+| `webRequest` | detect media requests (observe only) |
+| `declarativeNetRequest` | set `Referer` on the extension's own requests |
+| `tabs` | page title (the default file name); clear a tab's list on navigation |
+| `storage` | detections, download records, thumbnails, settings |
+| `downloads` | save the file; "Show in folder" |
+| `offscreen` | the document that runs downloads |
+| `sidePanel` | the UI |
 
 ---
 
-## 3. Detection → Data Model
+## 3. Reliability
 
-```ts
-type StreamId = string; // sha1(manifestUrl)
-
-interface CapturedHeaders {
-  referer?: string;
-  origin?: string;
-  userAgent?: string;
-  cookie?: string;        // assembled via chrome.cookies for the manifest origin
-  authorization?: string;
-}
-
-interface Variant {
-  url: string;            // absolute media-playlist URL
-  bandwidth: number;      // bits/s from #EXT-X-STREAM-INF
-  resolution?: string;    // e.g. "1920x1080"
-  codecs?: string;
-}
-
-interface Detection {
-  id: StreamId;
-  tabId: number;
-  manifestUrl: string;
-  pageUrl: string;
-  pageTitle: string;
-  kind: 'master' | 'media';
-  variants: Variant[];        // [single] for media-only
-  durationSec?: number;       // sum of #EXTINF (media playlist)
-  encryption: 'none' | 'aes-128' | 'unsupported-drm';
-  live: boolean;              // true if no #EXT-X-ENDLIST
-  supported: boolean;         // false if live or unsupported-drm
-  unsupportedReason?: string;
-  headers: CapturedHeaders;
-  detectedAt: number;
-}
-```
-
-Manifest is fetched + parsed **once at detection** (cheap) to populate variants,
-duration, encryption, live flag, and the supported flag. Thumbnail generated lazily.
-
-### Job spec (SW → offscreen)
-```ts
-interface DownloadJob {
-  jobId: string;
-  detectionId: StreamId;
-  mediaPlaylistUrl: string;   // resolved chosen variant
-  headers: CapturedHeaders;
-  filename: string;           // sanitized, .mp4
-}
-```
+- **Downloads don't depend on the panel or the service worker.** Every download
+  runs in the offscreen document and continues when the panel is closed, the tab
+  moves on, or the service worker is stopped. A reopened panel lists running and
+  finished downloads, until the browser or the extension restarts.
+- **One download at a time**; later ones wait in a queue.
+- **Fetching** (HLS and DASH): 6 segments in parallel; playlists, keys and
+  segments get 3 attempts each, with exponential backoff from 250 ms. A direct
+  file is one request with no retry.
+- **Failure** of any part fails the whole job, stops its other fetches and shows
+  the error with a Retry button. Queued jobs still run. Retry starts over; there
+  is no resume.
+- **Cancel** stops a job's fetches and its remux (by terminating the ffmpeg
+  worker). A queued job reports "cancelled" when its turn comes. A cancel that
+  arrives after the remux, or after a direct file is fully fetched, is too late:
+  the file is saved.
+- **The offscreen document can die** (e.g. out of memory), and then nothing
+  reports the job's end. An open side panel notices the silence and has the
+  service worker check: jobs with no document are marked failed. A job still
+  starting gets 20 s first.
+- **Large files.** No step holds the whole video in memory: segments are written
+  to disk as they arrive, and ffmpeg reads and writes files there. The limit is
+  disk, not memory. At its peak an HLS or DASH download holds the video about
+  three times over: the fetched tracks and the remuxed file in the extension's
+  storage (counted against its quota), and Chrome's copy in Downloads. A direct
+  file is held twice.
+- **Clean-up.** A job's temporary files are deleted when it fails or is
+  cancelled, or when Chrome finishes copying the output into Downloads. Whatever
+  is left is deleted at browser startup and on extension install or update.
 
 ---
 
-## 4. Permissions (`manifest.json`)
-
-```jsonc
-{
-  "manifest_version": 3,
-  "permissions": [
-    "webRequest",        // observational detection
-    "storage",           // detections + thumbnail cache
-    "downloads",         // save final mp4
-    "offscreen",         // download worker host
-    "sidePanel",         // UI
-    "cookies",           // assemble auth cookies for fetch
-    "tabs"               // active-tab title/url + per-tab badge
-  ],
-  "host_permissions": ["<all_urls>"]  // observe + privileged fetch on any site
-}
-```
-
-> `<all_urls>` is the review-sensitive permission. Justified: must observe + fetch
-> on arbitrary sites. Documented in store listing.
+## 4. File Naming
+- Base name: the user's rename, else the page title. Each run of illegal
+  characters (`\ / : * ? " < > |`) becomes `_`, whitespace is collapsed and
+  trimmed, and the result is cut at 120 characters. If that leaves nothing: the
+  hostname of the stream or file URL, or `video` if it has none.
+- Extension: a direct file keeps its own (`.mp4` if its URL has none); HLS and
+  DASH are `.mp4`.
+- The row shows exactly the name that will be saved.
+- Name collisions are left to Chrome, which adds a number.
 
 ---
 
-## 5. Reliability
-
-- **Segment fetch concurrency**: 6 parallel (configurable const), queue the rest.
-- **Retry**: 3 attempts per segment, exponential backoff (250ms × 2ⁿ), then fail job.
-- **Progress**: report `fetched/total` segments during fetch phase, then a
-  remux phase (indeterminate or ffmpeg progress callback).
-- **No memory ceiling; a disk one instead.** No step holds the stream in
-  memory: segments go to OPFS files as they arrive, ffmpeg reads those lazily
-  and writes its output to OPFS directly, and Chrome copies that file into
-  Downloads. Peak disk use is about twice the video's size (the tracks + the
-  output while remuxing; then the output + its copy in Downloads); it counts
-  against the extension's storage quota (by default a share of the disk).
-  History: holding the stream in memory made peak memory a bit over twice the
-  stream's size, and an 8.7 GB stream failed with "RangeError: Array buffer
-  allocation failed". Before that, one `Worker.postMessage` per ffmpeg
-  read/write failed past `0x7fe00000` bytes. Making a Blob per segment as it
-  arrived also failed: past ~2 GiB, Chrome 159 returned unreadable Blobs.
-- **Cancellation**: side panel can cancel a job → offscreen aborts fetches and
-  terminates the ffmpeg worker (the only way to stop a running remux). Every
-  remux runs on a fresh ffmpeg in a fresh worker.
-- **Service-worker restarts**: a job must finish correctly with the SW stopped
-  mid-download (covered by the `big` E2E case).
-- **Offscreen document death** (e.g. out of memory): nothing can report the
-  job's end, so the side panel checks that the document still exists once its
-  jobs have been silent for 2 s, and fails them if not.
-
----
-
-## 6. File Naming
-- Derive from page title, fallback hostname + timestamp.
-- Sanitize illegal filename chars; force `.mp4` extension.
-- Collisions: rely on `chrome.downloads` default uniquifier.
-
----
-
-## 7. Tech Stack
-- **TypeScript** everywhere.
-- **Vite + `@crxjs/vite-plugin`** — MV3 build, multi-entry (SW / offscreen /
-  sidepanel), HMR, static wasm assets.
-- **React** — side panel UI.
-- **hls.js** — preview playback + manifest parsing.
-- **@ffmpeg/ffmpeg + @ffmpeg/core** — single-threaded wasm, **bundled locally**
-  (MV3 CSP forbids remote wasm/script).
-
----
-
-## 8. Project Structure
-```
-video-dl-extension/
-├─ SPEC.md
-├─ package.json
-├─ tsconfig.json
-├─ vite.config.ts
-├─ public/
-│  └─ ffmpeg-core/          # bundled @ffmpeg/core wasm + js (local)
-├─ src/
-│  ├─ manifest.config.ts    # crxjs manifest definition
-│  ├─ shared/
-│  │  ├─ types.ts           # Detection, DownloadJob, messages
-│  │  ├─ messages.ts        # typed message channel helpers
-│  │  └─ m3u8.ts            # lightweight manifest parser (variants, key, endlist)
-│  ├─ background/
-│  │  ├─ index.ts           # SW entry: webRequest listeners, dispatch
-│  │  ├─ detect.ts          # match + classify + capture headers
-│  │  └─ store.ts           # per-tab detection state (storage.session)
-│  ├─ offscreen/
-│  │  ├─ offscreen.html
-│  │  ├─ index.ts           # job runner: fetch → ffmpeg → download
-│  │  ├─ fetcher.ts         # concurrent segment fetch + retry
-│  │  └─ ffmpeg.ts          # ffmpeg.wasm load + remux
-│  └─ sidepanel/
-│     ├─ index.html
-│     ├─ main.tsx
-│     ├─ App.tsx
-│     ├─ StreamRow.tsx       # row + quality dropdown + download/progress
-│     ├─ HoverPreview.tsx    # hls.js mini-player
-│     └─ thumbnail.ts        # hls.js → canvas → dataURL (cached)
-└─ ...
-```
-
----
-
-## 9. Build Sequence (incremental, each verifiable)
-
-1. **Scaffold**: Vite + @crxjs + React + manifest; empty SW, side panel "hello",
-   offscreen stub. Loads unpacked in Chrome. ✅ extension installs.
-2. **Detection**: webRequest listeners → log detected `.m3u8`. ✅ console shows
-   manifest URLs + headers on an HLS page.
-3. **Parse + classify**: `m3u8.ts` parses master/media; populate `Detection`
-   (variants, duration, encryption, live). ✅ correct classification on test
-   streams (VOD-TS, VOD-fMP4, AES-128, live, master multi-variant).
-4. **Side panel list**: render detections for active tab + badge count. ✅ rows
-   appear, live/DRM greyed.
-5. **Thumbnails**: lazy hls.js → canvas → cached dataURL. ✅ thumbnail per row.
-6. **Hover preview**: on-hover hls.js mini-player. ✅ plays on hover, tears down.
-7. **Download pipeline (TS, unencrypted)**: offscreen fetch + ffmpeg remux + save.
-   ✅ **smoke test passes** — playable mp4.
-8. **AES-128**: key fetch + ffmpeg decrypt. ✅ encrypted VOD → playable mp4.
-9. **fMP4**: `#EXT-X-MAP` init segment handling. ✅ CMAF VOD → playable mp4.
-10. **Progress + retry + cancel**: per-job progress bar, retry/backoff, cancel.
-    ✅ progress updates; flaky segment recovers; cancel stops cleanly.
-
----
-
-## 10. Open Risks (acknowledged)
-- **wasm memory OOM** on long streams — accepted MVP limit; clear error on failure.
-- **`<all_urls>`** store-review friction — documented justification.
-- **Sites with anti-bot / token-expiring segment URLs** — captured headers may go
-  stale between detection and download; surface failure, don't hang.
-- **ffmpeg.wasm cold-load** (~25-30MB) latency on first download — load lazily on
-  first job, show "preparing" state.
+## 5. Risks & Known Limits
+- **A DASH stream can be saved without sound**: if the video uses
+  `SegmentTemplate` but the audio uses `SegmentBase` or `SegmentList`, it is
+  listed as supported and only the video is downloaded.
+- **"Saved" means handed to Chrome.** If Chrome's copy into Downloads then fails
+  (e.g. the disk fills), the row still says Saved.
+- **Hotlink protection on a second host**: a download's `Referer` rule covers
+  only the manifest's (or file's) host, so protected segments served from
+  another host answer 403.
+- **Expiring tokens**: captured headers and segment URLs can go stale between
+  detection and download. The download fails with the server's status.
+- **Stalled servers**: the extension sets no timeout on a download's requests; a
+  server that stops answering can leave a job waiting until it is cancelled.
+- **MP4 index at the end**: a remuxed file has its index (`moov`) after the
+  media. Local players handle it; streaming it from a web server needs an
+  `ffmpeg -movflags +faststart` pass.
+- **Store review**: `<all_urls>` and `declarativeNetRequest` are
+  review-sensitive; §2 gives the reason for each.

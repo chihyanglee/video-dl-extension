@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { refererFor } from '../shared/request';
 import type { Detection, Variant } from '../shared/types';
 import { probe, type ProbeResult } from './fetch';
 import { Icon } from './icons';
@@ -15,7 +14,6 @@ export function DebugPanel({ detection }: { detection: Detection }) {
   const [manifest, setManifest] = useState<ProbeResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
-  const referer = refererFor(detection);
 
   const copy = (text: string, what: string) => {
     void navigator.clipboard.writeText(text);
@@ -111,13 +109,13 @@ export function DebugPanel({ detection }: { detection: Detection }) {
       <div className="dev-actions">
         <button
           disabled={busy}
-          onClick={() => run(async () => setProbeResult(await probe(detection.manifestUrl, referer)))}
+          onClick={() => run(async () => setProbeResult(await probe(detection.manifestUrl, detection)))}
         >
           Probe
         </button>
         <button
           disabled={busy}
-          onClick={() => run(async () => setManifest(await probe(detection.manifestUrl, referer, 4000)))}
+          onClick={() => run(async () => setManifest(await probe(detection.manifestUrl, detection, 4000)))}
         >
           View manifest
         </button>

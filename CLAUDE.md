@@ -6,10 +6,10 @@ Guidance for AI agents working in this repository.
 
 A Chrome **Manifest V3** extension that detects non-DRM **HLS** and **DASH**
 streams plus **direct video files**, previews them in a side panel, and downloads
-a selected quality as `.mp4` using **ffmpeg.wasm** — pure extension, **no native
-companion app** (the Video DownloadHelper v10 model). Authoritative design +
-decision log: `SPEC.md` (§1b is the current phase-2 scope). Status, build, and
-usage: `README.md`.
+them: a selected HLS/DASH quality as `.mp4` using **ffmpeg.wasm**, a direct file
+as it is. Pure extension, **no native companion app** (the Video DownloadHelper
+v10 model). `SPEC.md` is the source of truth for scope, reliability and risks;
+build and usage: `README.md`.
 
 ## Commands
 
@@ -30,26 +30,32 @@ Needs Node ≥ 22.12 (vitest 5). Load `dist/` as an unpacked extension at
 
 - **Unit tests (vitest)** cover the pure modules: the parsers (`shared/m3u8.ts`,
   `shared/mpd.ts`), AES (`offscreen/decrypt.ts`), `offscreen/fetcher.ts`,
-  `background/store.ts`, `background/jobs.ts`, `shared/jobState.ts`,
-  `sidepanel/fetch.ts`, `sidepanel/format.ts`, and the thumbnail cache. Add a
-  `*.test.ts` beside the module. Prefer a unit test for any change to parsing
-  or crypto.
+  `background/classify.ts`, `background/store.ts`, `background/jobs.ts`,
+  `background/lifecycle.ts`,
+  `shared/jobState.ts`, `shared/request.ts`, `sidepanel/fetch.ts`, `sidepanel/format.ts`,
+  `sidepanel/plan.ts`, and the thumbnail cache. Add a `*.test.ts` beside the
+  module. Prefer a unit test for any change to parsing or crypto.
+  `testing/fakeBrowser.ts` is the one in-memory `chrome` + OPFS for tests;
+  extend it rather than hand-writing mocks.
 - **End-to-end (`e2e/run.mjs`)** loads `dist/` into headless Chrome, serves
   generated fixtures from localhost, clicks through the real side panel, and
   checks each saved file with ffprobe. Run it for anything that touches
   detection, messaging, storage, the download pipeline, or the panel. Cases:
   `hls-ts`, `hls-aes` (rotating keys), `hls-fmp4` (demuxed audio + rename),
   `dash`, `file`, `hotlink-hls` / `hotlink-file` (403 without the page's
-  Referer), `paused` (pause survives a service-worker restart), `broken` (a
-  segment 404s mid-job, with a job queued behind), `cancel-early` (cancel before
-  the offscreen document exists), `crash` (the offscreen document dies mid-job),
-  `panel-close` (the panel goes away mid-thumbnail), `reopen` (the panel is
-  reopened mid-job, on another page: the job is listed, cancellable, and ends
-  right with the panel closed), `clear-undo` ("clear list" hides rows until
-  its undo window closes). Cases check that the
-  offscreen document closed and that no Referer rule or job file is left
-  behind. It needs
-  Chrome and `ffmpeg` + `ffprobe` on PATH.
+  Referer), `file-panel-close` (a direct file lands although the panel is
+  closed mid-download), `paused` (pause survives a service-worker restart),
+  `broken` (a segment 404s mid-job, with a job queued behind), `cancel-early`
+  (cancel before the offscreen document exists), `crash` (the offscreen document
+  dies mid-job), `sw-stop` (the service worker is stopped mid-job), `panel-close`
+  (the panel goes away mid-thumbnail), `reopen` (the panel is reopened mid-job,
+  on another page: the job is listed, cancellable, and ends right with the panel
+  closed), `clear-undo` ("clear list" hides rows until its undo window closes).
+  Cases check that the offscreen document closed and that no Referer rule or job
+  file is left behind. It needs Chrome and `ffmpeg` + `ffprobe` on PATH.
+  Puppeteer starts every new target paused and sometimes never lets a restarted
+  service worker go; the harness does it itself (`release`), or a job's record
+  would now and then stop changing.
 - A fix for a race or lifecycle bug gets an E2E case that fails without it (the
   `/slow/` fixture route holds segments back so a test can act mid-job).
 - `E2E_BIG=1 E2E_WORK=<dir on a real disk> pnpm e2e big` adds a 2.2 GB stream
@@ -71,15 +77,20 @@ mid-download, so it holds **no state in memory** and does no heavy work.
   `supported`, de-duplicate. One `classify*` function per kind.
 - `store.ts` — the per-tab `Detection[]` in `chrome.storage.session`. The only
   writer; every write is one atomic `mutateDetections`.
-- `jobs.ts` — HLS/DASH job records (`JobRecord`) in `chrome.storage.session`.
-  The only writer; every write is one atomic `mutateJob`.
-- `index.ts` — badge, tab cleanup, message routing, starting jobs, saving files.
+- `jobs.ts` — download job records (`JobRecord`) in `chrome.storage.session`.
+  The only writer; every write is one atomic `mutateJob`. Also the rules on a
+  record: the first end wins, and which jobs are dead without an offscreen
+  document.
+- `lifecycle.ts` — a job from start to release: the offscreen document, the
+  job's Referer rule, its files, the download link, the dead-job check.
+- `index.ts` — badge, tab cleanup, listeners, message routing.
 
-**`src/offscreen/` — offscreen document.** Runs HLS/DASH download jobs (it
+**`src/offscreen/` — offscreen document.** Runs every download job (it
 survives long work and has Workers). Created by the service worker for a job;
 closes itself when its queue is empty.
 - `index.ts` — job queue + pipeline: fetch tracks into files (`fetchToFile`) →
-  `muxToMp4` → save.
+  `muxToMp4` → save. A direct file is streamed into one file (`fetchDirect`) and
+  saved as is.
 - `fetcher.ts` — `fetchBytes` (retries, byte ranges).
 - `decrypt.ts` — AES-128-CBC and IV derivation.
 - `ffmpeg.ts` — `muxToMp4(dir, inputs, output, signal)`: one remux in a fresh
@@ -91,8 +102,11 @@ closes itself when its queue is empty.
   only when the undo window closes.
 - `useDetections.ts` — active tab + its live detection list.
 - `useJobs.ts` — download jobs: the stored records overlaid with the panel's
-  own entries; start / cancel / clear; runs direct-file downloads itself; fails
-  jobs whose offscreen document died.
+  own entries; start / cancel / clear; asks the service worker to check on jobs
+  when the offscreen document is gone.
+- `plan.ts` — what a download is called (base name + extension) and the
+  `DownloadJob` for a detection and variant. The row and `useJobs.start` share
+  it, so the row shows exactly the name that gets saved.
 - `StreamRow.tsx` — one row; its text comes from `format.ts` (durations,
   sizes, job status, error messages). `Thumb.tsx` — poster frame + preview
   (hover, click or keyboard); `HoverPreview.tsx` — the mini-player.
@@ -105,8 +119,9 @@ closes itself when its queue is empty.
 **`src/shared/`** — `types.ts` (`Detection`, `DownloadJob`, `JobProgress`,
 `JobRecord`), `jobState.ts` (the panel's pure decisions about job records),
 `messages.ts` (the `Message` union, `send`, `onMessage`), `storage.ts` (shared
-storage keys), `jobFiles.ts` (a job's files on disk), `request.ts` (Referer
-rules, `authHeaders`), `m3u8.ts`, `mpd.ts`, `file.ts`, `hash.ts`.
+storage keys), `jobFiles.ts` (a job's files on disk), `request.ts` (how a page's
+media is re-requested: cookies, `Authorization`, Referer rules), `m3u8.ts`,
+`mpd.ts`, `file.ts`, `hash.ts`.
 
 ### How data moves
 
@@ -115,39 +130,38 @@ rules, `authHeaders`), `m3u8.ts`, `mpd.ts`, `file.ts`, `hash.ts`.
 panel (`useDetections`) and the toolbar badge both watch `storage.onChanged` for
 that key. Writing the list *is* the notification; there is nothing to broadcast.
 
-**A download (HLS/DASH):**
+**A download:**
 1. Panel `useJobs.start` sends `START_DOWNLOAD` with a `DownloadJob` and the
    `Detection` snapshot, and shows its own `preparing` entry until the record
    appears.
-2. Service worker writes `job:<detectionId>` (`preparing`, later `queued` or
-   `error`), then `startJob` installs the job's Referer rule, creates the
-   offscreen document if needed, and resends `OFFSCREEN_START` until it is acked.
+2. Service worker (`lifecycle.startJob`) writes `job:<detectionId>`
+   (`preparing`, later `queued` or `error`), installs the job's Referer rule,
+   creates the offscreen document if needed, and resends `OFFSCREEN_START` until
+   it is acked.
 3. Offscreen document queues the job (one at a time) and broadcasts
    `JOB_PROGRESS`. The service worker writes it into the record (the first
-   terminal phase wins; unchanged phase + percent is not written) and, on a
-   terminal phase, removes the Referer rule. The panel shows the record, not
+   terminal phase wins; unchanged phase + percent + bytes is not written) and, on
+   a terminal phase, removes the Referer rule. The panel shows the record, not
    the message, so a reopened panel sees running and finished jobs alike.
    `CLEAR_JOBS` removes finished records.
 4. The tracks and the output are files in `jobs/<jobId>/` on disk (OPFS,
-   `shared/jobFiles.ts`). Offscreen sends `SAVE_JOB_OUTPUT` with a blob URL of
-   the output; the service worker calls `chrome.downloads` (offscreen documents
-   don't have it) and deletes the job's files when that download ends. It also
-   deletes them on a failed/cancelled job's terminal `JOB_PROGRESS`, and all of
-   them at browser startup.
+   `shared/jobFiles.ts`); a direct file is one `file.<ext>` there, with no
+   ffmpeg, and its whole download is the `saving` phase. Offscreen sends
+   `SAVE_JOB_OUTPUT` with a blob URL of the output; the service worker calls
+   `chrome.downloads` (offscreen documents don't have it) and deletes the job's
+   files when that download ends. It also deletes them on a failed/cancelled
+   job's terminal `JOB_PROGRESS`, and all of them at browser startup and on
+   extension install/update.
 5. Cancel goes panel → offscreen directly (`CANCEL_DOWNLOAD`). The panel
    repeats it when the job next shows signs of life (a `JOB_PROGRESS` or a
    record change), because a cancel sent before the offscreen document exists
    reaches nobody.
 
 Nothing reports the end of a job whose offscreen document died (out of memory),
-so the panel checks for the document after a quiet spell and reports the failure
-to the service worker itself (`useJobs`; a `preparing` record gets 20 s first).
-
-**A direct file** never becomes a `DownloadJob`: `useJobs.saveFile` fetches it
-in the panel (with a Referer rule), streams it into a job file on disk, and
-sends `SAVE_JOB_OUTPUT` like the offscreen document does (the reply carries the
-`downloadId` for the `done` progress). Its state is never stored: it dies with
-the panel.
+so the panel checks for the document after a quiet spell and, finding none, sends
+`CHECK_JOBS` (`useJobs`). The service worker looks again and fails the dead jobs,
+releasing them like any failed job (`lifecycle.checkJobs`; a `preparing` record
+gets 20 s first).
 
 **Messages.** `runtime.sendMessage` broadcasts to every context but the sender,
 so nothing is relayed. An `onMessage` handler must return `undefined` for a
@@ -175,16 +189,25 @@ real owner.
     (`NotReadableError`) on about 7 runs in 8;
   - all segments as byte arrays: peak memory over twice the video's size.
   Verify changes here with the `big` E2E case, and run it more than once.
-- **Referer rules have one implementation: `shared/request.ts`.** `fetch` drops
-  `Referer` (and `Cookie` / `User-Agent` / `Origin`), and hotlink-protected CDNs
-  (e.g. phncdn) 403 without it — which breaks detection, thumbnails, preview and
-  download alike. So it is rewritten with a `declarativeNetRequest` session
+- **Re-requesting a page's media has one implementation: `shared/request.ts`.**
+  Policy, for every request (detection, jobs, thumbnails, preview, probe):
+  cookies (`credentials: 'include'`); the captured `Authorization` wherever a
+  header can be set (not on a `<video>`), and only to the origin the page sent
+  it to (`authorizationOrigin`, recorded at capture): segments and keys on
+  another host never get the page's token; `Referer` = the captured one, else
+  the page (`refererFor`). A caller says only whose media (`PageAccess`: a
+  detection, a candidate, a job's headers) and, for a rule, the `Scope`: `'url'`
+  for one request, `'host'` for a player or a job. Use `pageFetch`,
+  `hlsXhrSetup`, `withRefererRule` / `addRefererRule` + `removeRefererRule`.
+  A job has no `pageUrl`, so `sidepanel/plan.ts` puts the effective Referer in
+  its headers.
+  Why a rule: `fetch` drops `Referer`, and hotlink-protected CDNs (e.g. phncdn)
+  403 without it, so it is rewritten with a `declarativeNetRequest` session
   rule, limited to the extension's own requests (`initiatorDomains`). Session
   rules are shared by all contexts and outlive the service worker, hence random
   ids. Offscreen documents **can't** call `declarativeNetRequest`: the service
-  worker owns a job's rule, with an id derived from the job id. Cookies ride on
-  `credentials: 'include'`; `Authorization` is allowed and comes from
-  `authHeaders`. Known limit: a job's rule covers the manifest's host only, so
+  worker owns a job's rule, with an id derived from the job id. Known limit: a
+  job's rule covers the manifest's (or direct file's) host only, so
   hotlink-protected segments served from a different host still 403.
 - **Live and DRM streams are listed but never downloaded** (`supported: false`
   with an `unsupportedReason`). Keep that.
@@ -220,7 +243,7 @@ real owner.
   it's declared as an explicit build input in `vite.config.ts`
   (`build.rolldownOptions.input.offscreen` — Vite 8 bundles with Rolldown). If
   you rename/move `offscreen.html`, update both that input
-  and `OFFSCREEN_PATH` in `src/background/index.ts`.
+  and `OFFSCREEN_PATH` in `src/background/lifecycle.ts`.
 - **`webRequest` is observational only** in MV3 (no blocking). Detection uses
   `onBeforeSendHeaders` (capture) + `onHeadersReceived` (classify). Skip requests
   whose `initiator` is `chrome-extension://` to avoid detecting our own fetches.
@@ -258,13 +281,14 @@ real owner.
   `aria-label`.
 - Buttons are at least 24×24 px; no text under 11px.
 - **`e2e/run.mjs` finds things by these selectors** — keep them when reshaping
-  a row: `.row`; `input.name` (its `title` ends with the manifest URL);
-  `.phase[data-phase]` (the raw `JobPhase`, present only while a job runs);
-  `.saved`; `.err`; `button.dl` (the first one starts the download);
-  `.progress button` (cancel, one click); `.thumb img`; `.link-btn` (only
-  "Clear finished": the harness clicks every one); `header .banner button`
-  (Undo); and the `aria-label`s "Pause detection", "Resume detection" and
-  "Clear detected list".
+  a row. In the harness they are all in one block (`row()`, `inRow()` and the
+  panel actions after them), so a change to one is made there: `.row`;
+  `input.name` (its `title` ends with the manifest URL); `.phase[data-phase]`
+  (the raw `JobPhase`, present only while a job runs); `.saved`; `.err`;
+  `button.dl` (the first one starts the download); `.progress button` (cancel,
+  one click); `.thumb img`; `.link-btn` (only "Clear finished": the harness
+  clicks every one); `header .banner button` (Undo); and the `aria-label`s
+  "Pause detection", "Resume detection" and "Clear detected list".
 
 ## Scope discipline
 
