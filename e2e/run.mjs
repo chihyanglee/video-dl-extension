@@ -172,6 +172,10 @@ for (const u of new URLSearchParams(location.search).getAll('u')) {
 }
 </script>`;
 
+// Response bodies held half-sent by the /held/ route, until a test lets them go.
+const held = [];
+const releaseHeld = () => held.splice(0).forEach((send) => send());
+
 function serve() {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
@@ -195,6 +199,10 @@ function serve() {
       pathname = pathname.slice('/slow'.length);
       if (/\.(ts|m4s)$/.test(pathname)) delay = SLOW_MS;
     }
+    // /held/<path> is <path> whose whole-file GET stops half-way until
+    // releaseHeld(). Range requests (<video>, thumbnails) are served as usual.
+    const hold = pathname.startsWith('/held/');
+    if (hold) pathname = pathname.slice('/held'.length);
     const file = path.join(WWW, pathname);
     if (!file.startsWith(WWW) || !fs.existsSync(file) || !fs.statSync(file).isFile()) return res.writeHead(404).end();
     const size = fs.statSync(file).size;
@@ -208,6 +216,11 @@ function serve() {
         return fs.createReadStream(file, { start, end }).pipe(res);
       }
       res.writeHead(200, { ...head, 'content-length': size });
+      if (hold) {
+        const half = Math.floor(size / 2);
+        fs.createReadStream(file, { end: half - 1 }).pipe(res, { end: false });
+        return held.push(() => fs.createReadStream(file, { start: half }).pipe(res));
+      }
       fs.createReadStream(file).pipe(res);
     }, delay);
   });
@@ -226,6 +239,7 @@ const CASES = {
   file: { url: '/file/video.mp4', expected: 'file' },
   'hotlink-hls': { url: '/protected/hls-ts/master.m3u8' },
   'hotlink-file': { url: '/protected/file/video.mp4', expected: 'file' },
+  'file-panel-close': { url: '/held/file/video.mp4', expected: 'file', scenario: 'filePanelClose' },
   paused: { url: '/hls-ts/master.m3u8', scenario: 'paused' },
   broken: { url: '/slow/hls-broken/index.m3u8', scenario: 'broken' },
   'cancel-early': { url: '/hls-ts/master.m3u8', scenario: 'cancelEarly' },
@@ -627,6 +641,28 @@ try {
     return `cancelled from a reopened panel; finished with the panel closed: ${summary}`;
   };
 
+  // A direct file's download doesn't depend on the panel: closed mid-body, it
+  // still lands in Downloads.
+  const filePanelCloseScenario = async (name, c) => {
+    const panelUrl = panel.url();
+    await open(name, [c.url]);
+    await inRow(c.url, 'button.dl');
+    await until('the file to be half-way', 30_000, async () => held.length && (await row(c.url)).phase === 'saving');
+    await panel.goto('about:blank');
+    await sleep(1_000);
+    releaseHeld();
+    const file = path.join(DOWNLOADS, `e2e-${name}.mp4`);
+    try {
+      await until('the file to land with the panel closed', 30_000, () => fs.existsSync(file));
+    } finally {
+      await panel.goto(panelUrl);
+    }
+    const summary = await finished(c.url, `e2e-${name}.mp4`, expected[c.expected]);
+    await offscreenClosed();
+    await noRefererRules();
+    return `panel closed mid-download; ${summary}`;
+  };
+
   // "Clear list" only hides rows until its undo window (5 s) closes: Undo
   // brings them back for good, and without it they are dismissed for real.
   const clearUndoScenario = async (name, c) => {
@@ -664,6 +700,7 @@ try {
     cancelEarly: cancelEarlyScenario,
     crash: crashScenario,
     panelClose: panelCloseScenario,
+    filePanelClose: filePanelCloseScenario,
   };
 
   for (const name of names) {
@@ -677,6 +714,7 @@ try {
       await panel.$$eval('.link-btn', (bs) => bs.forEach((b) => b.click()));
     } catch (e) {
       failed = true;
+      releaseHeld();
       const rows = await panel.$$eval('.row', (els) => els.map((el) => el.innerText.replace(/\s+/g, ' '))).catch(() => []);
       result = `FAIL  ${e.message}\n          panel rows: ${JSON.stringify(rows)}`;
       await panel.reload().catch(() => void 0);

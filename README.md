@@ -23,8 +23,8 @@ ffmpeg.wasm in the browser.
   quality variants, duration, encryption/DRM, and live-vs-VOD.
 - **DASH download**: parse the MPD, fetch the chosen video representation + best
   audio representation, and **mux them** into one mp4 with ffmpeg (`-c copy`).
-- **Direct files**: fetched in the side panel and saved as a blob (no ffmpeg).
-  The fetch carries the page `Referer` via a scoped `declarativeNetRequest` rule
+- **Direct files**: streamed to disk by the offscreen document and saved as they
+  are (no ffmpeg); closing the panel doesn't stop them. The fetch carries the page `Referer` via a scoped `declarativeNetRequest` rule
   so hotlink-protected CDNs don't return a 403 error page.
 - **Side panel UI** (React): per-tab stream list, toolbar badge count, pause
   detection, clear the list (with undo), light and dark themes. Downloads are
@@ -146,10 +146,10 @@ video-dl-extension/
    │  ├─ detect.ts            # webRequest: spot candidates + capture headers
    │  ├─ classify.ts          # candidate → Detection (fetch + parse + de-dup)
    │  ├─ store.ts             # per-tab detection list (storage.session), sole writer
-   │  └─ jobs.ts              # HLS/DASH job records (storage.session), sole writer
+   │  └─ jobs.ts              # download job records (storage.session), sole writer
    ├─ offscreen/
    │  ├─ offscreen.html
-   │  ├─ index.ts             # job queue: fetch tracks (HLS / DASH) → mux → save
+   │  ├─ index.ts             # job queue: fetch (tracks → mux, or a direct file) → save
    │  ├─ fetcher.ts           # fetch with retry/backoff + byte ranges
    │  ├─ decrypt.ts           # AES-128-CBC (Web Crypto) + IV derivation
    │  ├─ ffmpeg.ts            # muxToMp4: one remux in a fresh worker
@@ -159,7 +159,7 @@ video-dl-extension/
       ├─ main.tsx
       ├─ App.tsx              # layout: header, Downloads section, Detected list
       ├─ useDetections.ts     # active tab + its live detection list
-      ├─ useJobs.ts           # download jobs (stored records + the panel's own); direct files
+      ├─ useJobs.ts           # download jobs (stored records + the panel's own)
       ├─ usePendingClear.ts   # "clear list" with undo
       ├─ StreamRow.tsx        # row: name, quality, download, progress, errors
       ├─ format.ts            # row text: durations, sizes, job status, error messages
@@ -257,8 +257,9 @@ Chrome (`CHROME_PATH` overrides the lookup) and `ffmpeg` + `ffprobe` on PATH.
 | `hls-aes` | AES-128 with key rotation, explicit + sequence-number IVs |
 | `hls-fmp4` | fMP4 with demuxed audio; renaming the file |
 | `dash` | `SegmentTemplate` + `SegmentTimeline`, video + audio muxed |
-| `file` | direct `.mp4` (fetched by the side panel) |
+| `file` | direct `.mp4` |
 | `hotlink-hls`, `hotlink-file` | server answers 403 without the page's `Referer` |
+| `file-panel-close` | a direct file lands although the panel is closed mid-download |
 | `paused` | pausing detection survives a service-worker restart |
 | `broken` | a segment 404s mid-job: the error sticks and the queued job still runs |
 | `cancel-early` | cancelling before the offscreen document exists |
@@ -281,8 +282,6 @@ about 4× the stream's size in free disk:
   storage) before Chrome copies it into Downloads, so it needs about twice the
   video's size free. Memory stays small: Chrome peaked at 4.4 GiB in all
   for an 8.8 GB download, where holding it in memory had needed over 8 GiB.
-- **Direct files need the side panel open** until they finish downloading (the
-  panel fetches them itself, to send the page's `Referer`).
 - **MP4 index at the end:** the saved MP4 has its index (`moov`) after the
   media. Every player handles that for a local file; to stream it from a web
   server, run `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4`.

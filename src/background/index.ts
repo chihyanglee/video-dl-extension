@@ -55,7 +55,7 @@ async function ensureOffscreen(): Promise<void> {
     .createDocument({
       url: OFFSCREEN_PATH,
       reasons: [chrome.offscreen.Reason.WORKERS, chrome.offscreen.Reason.BLOBS],
-      justification: 'Fetch HLS/DASH segments and remux them to MP4 with ffmpeg.wasm.',
+      justification: 'Download video files and HLS/DASH streams; remux streams to MP4 with ffmpeg.wasm.',
     })
     .finally(() => {
       creating = null;
@@ -70,12 +70,13 @@ const jobRuleId = (jobId: string): number => 1 + parseInt(hashId(jobId).slice(0,
 async function startJob(job: DownloadJob): Promise<void> {
   // The offscreen document can't use declarativeNetRequest, so the Referer
   // rewrite its fetches need (shared/request.ts) is installed here, for the
-  // manifest's host, until the job's terminal JOB_PROGRESS.
-  const manifestUrl =
-    job.source.type === 'hls' ? job.source.mediaPlaylistUrl : job.source.mpdUrl;
+  // manifest's (or direct file's) host, until the job's terminal JOB_PROGRESS.
+  const { source } = job;
+  const url =
+    source.type === 'hls' ? source.mediaPlaylistUrl : source.type === 'dash' ? source.mpdUrl : source.url;
   const { referer } = job.headers;
   if (referer) {
-    await addRefererRule(hostFilter(manifestUrl), referer, jobRuleId(job.jobId));
+    await addRefererRule(hostFilter(url), referer, jobRuleId(job.jobId));
   }
 
   // The offscreen document closes itself once its queue drains, and after
@@ -105,7 +106,7 @@ async function startRecordedJob(job: DownloadJob, detection: Detection): Promise
 }
 
 // --- Saving a job's output ---
-// The MP4 is a file on disk (shared/jobFiles.ts). Chrome copies it into
+// The output is a file on disk (shared/jobFiles.ts). Chrome copies it into
 // Downloads after download() returns, so the file has to stay until that
 // download ends; the download id → job id link lives in storage.session.
 
@@ -162,7 +163,6 @@ onMessage((msg) => {
 
     case 'JOB_PROGRESS': {
       const { phase, jobId, detectionId } = msg.progress;
-      // Direct-file jobs have no record, so theirs is dropped there.
       const recorded = recordProgress(msg.progress);
       if (!isTerminal(phase)) return recorded.then(ok);
       // A finished job's files go when its download ends (savingEnded). The

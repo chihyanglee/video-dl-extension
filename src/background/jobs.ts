@@ -1,10 +1,9 @@
 import { detectionIdOfJobKey, jobKey } from '../shared/storage';
 import { isTerminal, type Detection, type JobProgress, type JobRecord, type StreamId } from '../shared/types';
 
-// HLS/DASH job records in chrome.storage.session, one key per detection: a
+// Download job records in chrome.storage.session, one key per detection: a
 // download outlives the side panel that started it. Like store.ts, this module
-// is the only writer and a write is the change notification. (Direct-file jobs
-// run in the panel, die with it, and are never stored.)
+// is the only writer and a write is the change notification.
 
 async function getJob(detectionId: StreamId): Promise<JobRecord | undefined> {
   const key = jobKey(detectionId);
@@ -39,12 +38,13 @@ export function mutateJob(
 export function withProgress(record: JobRecord | undefined, progress: JobProgress): JobRecord | undefined {
   // Gone, or replaced by a newer job for the same stream.
   if (!record || record.progress.jobId !== progress.jobId) return undefined;
-  const { phase, percent } = record.progress;
+  const { phase, percent, received } = record.progress;
   // The first end wins: a late segment, or the panel's watchdog acting on a
   // record it read just before the job's "done", must not undo it.
   if (isTerminal(phase)) return undefined;
-  // Spare a write per segment when nothing visible moved.
-  if (phase === progress.phase && percent === progress.percent) return undefined;
+  // Spare a write per segment when nothing visible moved. (A file of unknown
+  // size moves only in `received`.)
+  if (phase === progress.phase && percent === progress.percent && received === progress.received) return undefined;
   return { ...record, progress };
 }
 

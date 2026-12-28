@@ -40,7 +40,8 @@ Needs Node ≥ 22.12 (vitest 5). Load `dist/` as an unpacked extension at
   detection, messaging, storage, the download pipeline, or the panel. Cases:
   `hls-ts`, `hls-aes` (rotating keys), `hls-fmp4` (demuxed audio + rename),
   `dash`, `file`, `hotlink-hls` / `hotlink-file` (403 without the page's
-  Referer), `paused` (pause survives a service-worker restart), `broken` (a
+  Referer), `file-panel-close` (a direct file lands although the panel is
+  closed mid-download), `paused` (pause survives a service-worker restart), `broken` (a
   segment 404s mid-job, with a job queued behind), `cancel-early` (cancel before
   the offscreen document exists), `crash` (the offscreen document dies mid-job),
   `panel-close` (the panel goes away mid-thumbnail), `reopen` (the panel is
@@ -71,15 +72,16 @@ mid-download, so it holds **no state in memory** and does no heavy work.
   `supported`, de-duplicate. One `classify*` function per kind.
 - `store.ts` — the per-tab `Detection[]` in `chrome.storage.session`. The only
   writer; every write is one atomic `mutateDetections`.
-- `jobs.ts` — HLS/DASH job records (`JobRecord`) in `chrome.storage.session`.
+- `jobs.ts` — download job records (`JobRecord`) in `chrome.storage.session`.
   The only writer; every write is one atomic `mutateJob`.
 - `index.ts` — badge, tab cleanup, message routing, starting jobs, saving files.
 
-**`src/offscreen/` — offscreen document.** Runs HLS/DASH download jobs (it
+**`src/offscreen/` — offscreen document.** Runs every download job (it
 survives long work and has Workers). Created by the service worker for a job;
 closes itself when its queue is empty.
 - `index.ts` — job queue + pipeline: fetch tracks into files (`fetchToFile`) →
-  `muxToMp4` → save.
+  `muxToMp4` → save. A direct file is streamed into one file (`fetchDirect`) and
+  saved as is.
 - `fetcher.ts` — `fetchBytes` (retries, byte ranges).
 - `decrypt.ts` — AES-128-CBC and IV derivation.
 - `ffmpeg.ts` — `muxToMp4(dir, inputs, output, signal)`: one remux in a fresh
@@ -91,8 +93,8 @@ closes itself when its queue is empty.
   only when the undo window closes.
 - `useDetections.ts` — active tab + its live detection list.
 - `useJobs.ts` — download jobs: the stored records overlaid with the panel's
-  own entries; start / cancel / clear; runs direct-file downloads itself; fails
-  jobs whose offscreen document died.
+  own entries; start / cancel / clear; fails jobs whose offscreen document
+  died.
 - `StreamRow.tsx` — one row; its text comes from `format.ts` (durations,
   sizes, job status, error messages). `Thumb.tsx` — poster frame + preview
   (hover, click or keyboard); `HoverPreview.tsx` — the mini-player.
@@ -115,7 +117,7 @@ rules, `authHeaders`), `m3u8.ts`, `mpd.ts`, `file.ts`, `hash.ts`.
 panel (`useDetections`) and the toolbar badge both watch `storage.onChanged` for
 that key. Writing the list *is* the notification; there is nothing to broadcast.
 
-**A download (HLS/DASH):**
+**A download:**
 1. Panel `useJobs.start` sends `START_DOWNLOAD` with a `DownloadJob` and the
    `Detection` snapshot, and shows its own `preparing` entry until the record
    appears.
@@ -129,7 +131,8 @@ that key. Writing the list *is* the notification; there is nothing to broadcast.
    the message, so a reopened panel sees running and finished jobs alike.
    `CLEAR_JOBS` removes finished records.
 4. The tracks and the output are files in `jobs/<jobId>/` on disk (OPFS,
-   `shared/jobFiles.ts`). Offscreen sends `SAVE_JOB_OUTPUT` with a blob URL of
+   `shared/jobFiles.ts`); a direct file is one `file.<ext>` there, with no
+   ffmpeg, and its whole download is the `saving` phase. Offscreen sends `SAVE_JOB_OUTPUT` with a blob URL of
    the output; the service worker calls `chrome.downloads` (offscreen documents
    don't have it) and deletes the job's files when that download ends. It also
    deletes them on a failed/cancelled job's terminal `JOB_PROGRESS`, and all of
@@ -142,12 +145,6 @@ that key. Writing the list *is* the notification; there is nothing to broadcast.
 Nothing reports the end of a job whose offscreen document died (out of memory),
 so the panel checks for the document after a quiet spell and reports the failure
 to the service worker itself (`useJobs`; a `preparing` record gets 20 s first).
-
-**A direct file** never becomes a `DownloadJob`: `useJobs.saveFile` fetches it
-in the panel (with a Referer rule), streams it into a job file on disk, and
-sends `SAVE_JOB_OUTPUT` like the offscreen document does (the reply carries the
-`downloadId` for the `done` progress). Its state is never stored: it dies with
-the panel.
 
 **Messages.** `runtime.sendMessage` broadcasts to every context but the sender,
 so nothing is relayed. An `onMessage` handler must return `undefined` for a
@@ -184,7 +181,7 @@ real owner.
   ids. Offscreen documents **can't** call `declarativeNetRequest`: the service
   worker owns a job's rule, with an id derived from the job id. Cookies ride on
   `credentials: 'include'`; `Authorization` is allowed and comes from
-  `authHeaders`. Known limit: a job's rule covers the manifest's host only, so
+  `authHeaders`. Known limit: a job's rule covers the manifest's (or direct file's) host only, so
   hotlink-protected segments served from a different host still 403.
 - **Live and DRM streams are listed but never downloaded** (`supported: false`
   with an `unsupportedReason`). Keep that.

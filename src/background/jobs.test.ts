@@ -34,6 +34,12 @@ describe('withProgress', () => {
     expect(withProgress(at, progress('segments', { percent: 10, fetched: 2 }))).toBeUndefined();
   });
 
+  it('counts a changed byte count as movement (a file of unknown size)', () => {
+    const at = record(progress('saving', { percent: 0, received: 1000 }));
+    expect(withProgress(at, progress('saving', { percent: 0, received: 2000 }))?.progress.received).toBe(2000);
+    expect(withProgress(at, progress('saving', { percent: 0, received: 1000 }))).toBeUndefined();
+  });
+
   it('ignores another job and a missing record', () => {
     expect(withProgress(record(progress('remux')), progress('done', { jobId: 'old' }))).toBeUndefined();
     expect(withProgress(undefined, progress('done'))).toBeUndefined();

@@ -39,13 +39,16 @@ Phase 1 (HLS) is implemented. Phase 2 adds two source types:
   separates a standalone file from HLS/DASH segments (fetched as
   `xmlhttprequest` via MSE), avoiding segment noise.
 - Skip segment-like extensions (`.ts`, `.m4s`).
-- **Download** with `chrome.downloads.download({ url })`, **no ffmpeg, no
-  offscreen**: Chrome's download manager streams the file to disk (any size)
-  and sends the browser's cookies. It does not send the page's `Referer`,
-  which hotlink-protected CDNs require, so a `declarativeNetRequest` rule
-  (§2.3) adds it for the download's lifetime. The side panel polls the
-  download for progress. Size from `Content-Length` (or the total in
-  `Content-Range`).
+- **Download** (offscreen, **no ffmpeg**): a job like any other (§2.2), queued
+  with the HLS/DASH ones. One `fetch` (cookies; no retry) streams the body into
+  `jobs/<jobId>/file.<ext>` on disk (any size), then the same save hand-off.
+  Not `chrome.downloads` on the URL itself: hotlink-protected CDNs require the
+  page's `Referer`, and no `declarativeNetRequest` rule applies to the download
+  manager's requests. The job's `Referer` is the captured one, else the page
+  URL. Phases: `preparing` → `queued` → `saving` (the whole download) → `done`
+  / `error` / `cancelled`; progress is the percent of `Content-Length`, or the
+  bytes received when it is unknown. Size shown on the row from
+  `Content-Length` (or the total in `Content-Range`).
 - A direct-file `Detection` has `kind: 'file'`, a single variant, `encryption:
   'none'`, `supported: true`.
 
@@ -150,7 +153,8 @@ Created via `chrome.offscreen.createDocument` with reason `WORKERS` (+ `BLOBS`).
 Hosts the whole download pipeline because the SW would be killed mid-job (~30s
 idle limit) and lacks DOM/stable Workers.
 
-Pipeline per job:
+A direct file (§1b) is only step 6's kind of write (one response, into
+`jobs/<jobId>/file.<ext>`) followed by step 8. Pipeline per HLS job:
 1. **Fetch master/media playlist** (privileged extension fetch → bypasses page
    CORS; replays captured headers).
 2. If master → already resolved to chosen variant URL by side panel; fetch that
@@ -205,10 +209,9 @@ cross-origin-isolation (COOP/COEP) setup. CPU is light because we only remux.
     may reappear if the page re-requests its manifest.)
   - duration, est. size, quality **dropdown** (master variants), **Download** button.
   - Unsupported (live/DRM) rows greyed with reason badge, no download (still dismissable).
-- **Progress**: live progress bar per active job. HLS/DASH jobs are read from
-  the SW's `job:*` records (each with a snapshot of its detection), so running
-  and finished ones survive closing the panel. Direct-file downloads run in the
-  panel and end with it.
+- **Progress**: live progress bar per active job. Jobs (HLS, DASH and direct
+  files) are read from the SW's `job:*` records (each with a snapshot of its
+  detection), so running and finished ones survive closing the panel.
 
 ### 2.4 Thumbnail / Preview detail
 - Chrome `<video>` cannot play `.m3u8` natively → **hls.js** drives an off-DOM
@@ -281,9 +284,12 @@ duration, encryption, live flag, and the supported flag. Thumbnail generated laz
 interface DownloadJob {
   jobId: string;
   detectionId: StreamId;
-  mediaPlaylistUrl: string;   // resolved chosen variant
+  source:
+    | { type: 'hls'; mediaPlaylistUrl: string; audioPlaylistUrl?: string } // resolved chosen variant
+    | { type: 'dash'; mpdUrl: string; videoRepId: string }
+    | { type: 'file'; url: string };
   headers: CapturedHeaders;
-  filename: string;           // sanitized, .mp4
+  filename: string;           // sanitized; .mp4, or a direct file's own extension
 }
 ```
 

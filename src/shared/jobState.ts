@@ -18,7 +18,7 @@ interface Entry {
   detection?: Detection;
 }
 
-/** Stored records under the panel's own entries (direct files, just-clicked starts). */
+/** Stored records under the panel's own entries (just-clicked starts). */
 export function overlayJobs(
   stored: Record<StreamId, JobRecord>,
   local: Record<StreamId, Entry>,

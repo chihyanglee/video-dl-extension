@@ -14,7 +14,7 @@ export function tabIdOfDetectionsKey(key: string): number | undefined {
 }
 
 /**
- * storage.session — one HLS/DASH download's `JobRecord`. Only the service worker
+ * storage.session — one download's `JobRecord`. Only the service worker
  * writes it (background/jobs.ts); the side panel reads and watches it.
  */
 export const jobKey = (detectionId: string): string => `job:${detectionId}`;

@@ -2,6 +2,7 @@ import { parseMedia, type SegmentRef } from '../shared/m3u8';
 import { onMessage, send } from '../shared/messages';
 import { buildSegmentUrls, parseMpd, type DashRep } from '../shared/mpd';
 import { jobDir } from '../shared/jobFiles';
+import { authHeaders } from '../shared/request';
 import type { DownloadJob, JobPhase, JobProgress, JobSource } from '../shared/types';
 import { decryptSegment, importAesKey, parseIv } from './decrypt';
 import { fetchBytes } from './fetcher';
@@ -12,12 +13,15 @@ import { muxToMp4 } from './ffmpeg';
 // its queue drains.
 //
 //   job → fetch the tracks into files (hlsInputs / dashInputs) → muxToMp4 → save
+//   direct file → stream it into a file (fetchDirect) → save
 //
 // Every byte goes through files on disk (shared/jobFiles.ts), never one big
 // buffer: a download can be bigger than the memory Chrome will give a page.
 
 const FETCH_CONCURRENCY = 6;
 const OUTPUT = 'out.mp4';
+// A direct file of unknown size reports its byte count at most this often.
+const BYTES_EVERY_MS = 500;
 
 // --- progress -------------------------------------------------------------
 
@@ -183,34 +187,87 @@ async function dashInputs(
   ];
 }
 
+// --- direct file ----------------------------------------------------------
+
+/** Stream the file into `dir`, no ffmpeg. 'saving' covers the whole download. */
+async function fetchDirect(
+  job: DownloadJob,
+  url: string,
+  dir: FileSystemDirectoryHandle,
+  signal: AbortSignal,
+): Promise<{ name: string; received: number }> {
+  void report(job, 'saving'); // no percent yet: an indeterminate bar
+  // Chrome types the File by its name, and renames a typeless download to .txt.
+  const name = `file${job.filename.slice(job.filename.lastIndexOf('.'))}`;
+  const res = await fetch(url, { headers: authHeaders(job.headers), credentials: 'include', signal });
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+  const total = Number(res.headers.get('content-length')) || 0;
+  let received = 0;
+  let last = -1;
+  let lastAt = 0;
+  // Each report can cost a storage write: only when something visible moves.
+  const progress = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, out) {
+      received += chunk.length;
+      const percent = total ? Math.round((received / total) * 100) : 0;
+      // Without a Content-Length the percent stays 0: the bytes are the progress.
+      if (total ? percent !== last : Date.now() - lastAt >= BYTES_EVERY_MS) {
+        last = percent;
+        lastAt = Date.now();
+        void report(job, 'saving', { percent, received });
+      }
+      out.enqueue(chunk);
+    },
+  });
+  const file = await dir.getFileHandle(name, { create: true });
+  await res.body.pipeThrough(progress).pipeTo(await file.createWritable());
+  return { name, received };
+}
+
 // --- one job --------------------------------------------------------------
+
+/** HLS / DASH: fetch the tracks and remux them into OUTPUT. */
+async function buildMp4(
+  job: DownloadJob,
+  source: Exclude<JobSource, { type: 'file' }>,
+  dir: FileSystemDirectoryHandle,
+  signal: AbortSignal,
+): Promise<void> {
+  void report(job, 'manifest', { percent: 1 });
+  const inputs =
+    source.type === 'hls'
+      ? await hlsInputs(job, source, dir, signal)
+      : await dashInputs(job, source, dir, signal);
+
+  void report(job, 'remux', { percent: 80 });
+  await muxToMp4(dir, inputs, OUTPUT, signal);
+  // Free their disk space before Chrome copies the output into Downloads.
+  for (const name of inputs) await dir.removeEntry(name);
+
+  void report(job, 'saving', { percent: 95 });
+}
 
 async function runJob(job: DownloadJob, controller: AbortController): Promise<void> {
   const { signal } = controller;
   try {
     signal.throwIfAborted(); // cancelled while it was queued
-    void report(job, 'manifest', { percent: 1 });
     const dir = await jobDir(job.jobId);
-    const inputs =
-      job.source.type === 'hls'
-        ? await hlsInputs(job, job.source, dir, signal)
-        : await dashInputs(job, job.source, dir, signal);
-
-    void report(job, 'remux', { percent: 80 });
-    await muxToMp4(dir, inputs, OUTPUT, signal);
-    // Free their disk space before Chrome copies the output into Downloads.
-    for (const name of inputs) await dir.removeEntry(name);
-
-    void report(job, 'saving', { percent: 95 });
+    let output = OUTPUT;
+    let received: number | undefined; // direct files only
+    if (job.source.type === 'file') {
+      ({ name: output, received } = await fetchDirect(job, job.source.url, dir, signal));
+    } else {
+      await buildMp4(job, job.source, dir, signal);
+    }
     // Offscreen documents have no chrome.downloads; the service worker (same
     // origin, so it can resolve our blob: URL) starts the download, and deletes
-    // the job's files once Chrome has copied the MP4 (a File on disk) away.
-    const url = URL.createObjectURL(await (await dir.getFileHandle(OUTPUT)).getFile());
+    // the job's files once Chrome has copied the output (a File on disk) away.
+    const url = URL.createObjectURL(await (await dir.getFileHandle(output)).getFile());
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
     const saved = await send({ type: 'SAVE_JOB_OUTPUT', url, filename: job.filename, jobId: job.jobId });
     if (!saved?.ok) throw new Error(saved?.error ?? 'download failed');
 
-    await report(job, 'done', { percent: 100, downloadId: saved.downloadId });
+    await report(job, 'done', { percent: 100, received, downloadId: saved.downloadId });
   } catch (e) {
     // Whatever was thrown, a job the user cancelled ends as "cancelled". (The
     // service worker deletes the job's files when it sees that.)
@@ -254,7 +311,7 @@ onMessage((msg) => {
 
     case 'CANCEL_DOWNLOAD':
       controllers.get(msg.jobId)?.abort();
-      return undefined; // not ours alone: direct-file jobs live in the side panel
+      return undefined; // no reply needed: the job's "cancelled" progress is the answer
 
     default:
       return undefined;
