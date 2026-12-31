@@ -40,11 +40,14 @@ download button, never partly downloaded (one gap: §5).
   recognised as audio-only (`/aud/` or `/mp4a/` in its URL) gets no row of its
   own.
 - **One video, one row.** The playlists of a listed master get no rows of their
-  own. X/Twitter pages often request renditions without the master, so all
-  playlists sharing an `amplify_video/<id>` or `tweet_video/<id>` form one row:
-  the video renditions are its qualities, and the audio rendition, once the page
-  has requested it, is muxed in. The row can't be downloaded before a video
-  rendition is seen. A master, when seen, replaces them.
+  own; rows they got before the master was seen are folded into its row, which
+  keeps a name the user gave one of them. X/Twitter pages often request
+  renditions without the master, so all playlists sharing an
+  `amplify_video/<id>` or `tweet_video/<id>` form one row: the video renditions
+  are its qualities, and the audio rendition, once the page has requested it, is
+  muxed in. Before a video rendition is seen the row can't be downloaded, and
+  says so. A master, when seen, replaces them; the row keeps its name and its
+  place in the list.
 
 ### DASH (`.mpd`)
 - **Static, single-period** MPDs with `SegmentTemplate` addressing: `$Number$`

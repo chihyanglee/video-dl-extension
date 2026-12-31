@@ -12,6 +12,7 @@ let responses: Map<string, string | { status: number } | Error>;
 let requests: { url: string; init?: RequestInit; rules: chrome.declarativeNetRequest.Rule[] }[];
 
 beforeEach(() => {
+  vi.useRealTimers();
   browser = installFakeBrowser();
   browser.tabs.set(1, { title: 'A page' });
   responses = new Map();
@@ -120,6 +121,23 @@ describe('HLS', () => {
     expect(await rows()).toMatchObject([{ kind: 'master', manifestUrl: MASTER }]);
   });
 
+  it("gives the master the name the user gave one of its variant rows", async () => {
+    serveMaster();
+    const OTHER = 'https://cdn.example/other/index.m3u8';
+    responses.set(OTHER, media());
+    await classifyHls(candidate(OTHER)); // another video, renamed too
+    await classifyHls(candidate(LOW));
+    await classifyHls(candidate(HIGH));
+    const [other, , high] = await rows();
+    await patchDetection(1, other.id, { customName: 'other' });
+    await patchDetection(1, high.id, { customName: 'mine' });
+    await classifyHls(candidate(MASTER));
+    expect(await rows()).toMatchObject([
+      { manifestUrl: OTHER, customName: 'other' },
+      { manifestUrl: MASTER, customName: 'mine' },
+    ]);
+  });
+
   it('lists a media playlist on its own', async () => {
     responses.set(LOW, media());
     await classifyHls(candidate(LOW));
@@ -216,16 +234,18 @@ const see = async (...urls: string[]) => {
 describe('X/Twitter renditions', () => {
   beforeEach(serveX);
 
-  it('lists an audio rendition seen first, not yet downloadable', async () => {
+  it('lists an audio rendition seen first as not downloadable yet, and says why', async () => {
     await see(X_AUDIO);
-    const [row] = await rows();
-    expect(row).toMatchObject({ kind: 'master', variants: [], audioUrl: X_AUDIO, supported: false });
-    expect(row.unsupportedReason).toBeUndefined();
+    expect(await rows()).toMatchObject([
+      { kind: 'master', variants: [], audioUrl: X_AUDIO, supported: false, unsupportedReason: 'No video detected yet' },
+    ]);
   });
 
   it('collects renditions into one row, tallest first', async () => {
     await see(X_AUDIO, X_360);
-    expect(await rows()).toMatchObject([{ supported: true, variants: [{ url: X_360 }] }]);
+    const [row] = await rows();
+    expect(row).toMatchObject({ supported: true, variants: [{ url: X_360 }] });
+    expect(row.unsupportedReason).toBeUndefined(); // the reason goes with the first video
     await see(X_720);
     expect(await rows()).toMatchObject([
       {
@@ -269,13 +289,22 @@ describe('X/Twitter renditions', () => {
     expect(await rows()).toEqual(before);
   });
 
-  // Current behaviour, not necessarily wanted: the replacement is a new record.
-  it('drops a user-chosen name when the real master replaces the row', async () => {
+  it("keeps the user's name when a real master replaces the renditions", async () => {
     await see(X_360);
     const [row] = await rows();
     await patchDetection(1, row.id, { customName: 'mine' });
     await see(X_MASTER);
-    expect((await rows())[0].customName).toBeUndefined();
+    expect(await rows()).toMatchObject([{ manifestUrl: X_MASTER, customName: 'mine' }]);
+  });
+
+  // detectedAt orders the list, and with the id it is what a pending "clear list" hides.
+  it('keeps the time the row was first listed when a real master replaces the renditions', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000);
+    await see(X_360);
+    vi.setSystemTime(2_000);
+    await see(X_MASTER);
+    expect(await rows()).toMatchObject([{ manifestUrl: X_MASTER, detectedAt: 1_000 }]);
   });
 
   it('does not fetch again a rendition the group already holds', async () => {

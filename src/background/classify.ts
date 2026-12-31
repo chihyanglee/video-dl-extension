@@ -22,17 +22,17 @@ export interface Candidate {
 type DetectionFields = Pick<Detection, 'kind' | 'variants' | 'encryption' | 'live'> &
   Partial<Pick<Detection, 'durationSec' | 'bytes'>>;
 
+/** Live and DRM streams are listed but not downloaded. */
+const liveOrDrm = (d: Pick<Detection, 'live' | 'encryption'>): string | undefined =>
+  d.live ? 'Live stream' : d.encryption === 'unsupported-drm' ? 'DRM-protected' : undefined;
+
 /** Build a Detection. It is downloadable unless there is an `unsupportedReason`
- *  (default: live and DRM streams are listed but not downloaded). */
+ *  (default: `liveOrDrm`). */
 async function newDetection(
   c: Candidate,
   id: string,
   fields: DetectionFields,
-  unsupportedReason: string | undefined = fields.live
-    ? 'Live stream'
-    : fields.encryption === 'unsupported-drm'
-      ? 'DRM-protected'
-      : undefined,
+  unsupportedReason: string | undefined = liveOrDrm(fields),
 ): Promise<Detection> {
   return {
     id,
@@ -105,13 +105,15 @@ export async function classifyHls(c: Candidate): Promise<void> {
   if (isMaster(text)) {
     const master = await masterDetection(c, id, text);
     if (!master) return;
-    await mutateDetections(c.tabId, (list) =>
-      list.some((d) => d.id === id)
-        ? null
-        : // Its variant/audio playlists may have been seen first and listed as
-          // rows of their own; one video = one row, so fold them into the master.
-          [...list.filter((d) => !(d.kind === 'media' && belongsToMaster(master, d.manifestUrl))), master],
-    );
+    await mutateDetections(c.tabId, (list) => {
+      if (list.some((d) => d.id === id)) return null;
+      // Its variant/audio playlists may have been seen first and listed as
+      // rows of their own; one video = one row, so fold them into the master.
+      const folded = (d: Detection) => d.kind === 'media' && belongsToMaster(master, d.manifestUrl);
+      // A name the user gave one of them was a name for this video (the first, if several).
+      const customName = list.find((d) => folded(d) && d.customName)?.customName;
+      return [...list.filter((d) => !folded(d)), { ...master, customName }];
+    });
     return;
   }
 
@@ -174,6 +176,11 @@ function amplifyGroupId(url: string): string | null {
   return m ? m[1] : null;
 }
 
+/** A group is not downloadable before it has a video rendition. The row shows
+ *  the reason, so `supported` is never decided apart from it. */
+const groupReason = (g: Pick<Detection, 'live' | 'encryption' | 'variants'>): string | undefined =>
+  liveOrDrm(g) ?? (g.variants.length ? undefined : 'No video detected yet');
+
 /**
  * Merge a loose X/Twitter rendition playlist into one per-video detection
  * (id `gid`). Video renditions become quality variants; the audio rendition is
@@ -184,9 +191,14 @@ async function classifyGrouped(c: Candidate, gid: string, text: string): Promise
   if (isMaster(text)) {
     const master = await masterDetection(c, gid, text);
     if (!master) return;
-    await mutateDetections(c.tabId, (list) =>
-      list.some((d) => d.id === gid) ? list.map((d) => (d.id === gid ? master : d)) : [...list, master],
-    );
+    await mutateDetections(c.tabId, (list) => {
+      const cur = list.find((d) => d.id === gid);
+      if (!cur) return [...list, master];
+      // The same row, now described by its master: the user's name stays, and so
+      // does detectedAt (its place in the list, and what a pending clear hides).
+      const next = { ...master, customName: cur.customName, detectedAt: cur.detectedAt };
+      return list.map((d) => (d.id === gid ? next : d));
+    });
     return;
   }
 
@@ -199,17 +211,16 @@ async function classifyGrouped(c: Candidate, gid: string, text: string): Promise
     height: res ? Number(res[2]) : undefined,
   };
   const media = parseMedia(text, c.url);
-  // Built before the lock (it awaits); only used if this is the group's first rendition.
-  const first = await newDetection(c, gid, {
+  const fields: DetectionFields = {
     kind: 'master',
     variants: isAudio ? [] : [variant],
     durationSec: media.durationSec,
     encryption: media.encryption,
     live: !media.endlist,
-  });
+  };
+  // Built before the lock (it awaits); only used if this is the group's first rendition.
+  const first = await newDetection(c, gid, fields, groupReason(fields));
   if (isAudio) first.audioUrl = c.url;
-  // Not downloadable until at least one video variant exists.
-  first.supported = first.supported && first.variants.length > 0;
 
   await mutateDetections(c.tabId, (list) => {
     const cur = list.find((d) => d.id === gid);
@@ -221,7 +232,8 @@ async function classifyGrouped(c: Candidate, gid: string, text: string): Promise
       return cur.audioUrl ? null : replace({ ...cur, audioUrl: c.url });
     }
     const variants = [...cur.variants, variant].sort((a, b) => (b.height ?? 0) - (a.height ?? 0));
-    return replace({ ...cur, variants, supported: !cur.live && cur.encryption !== 'unsupported-drm' });
+    const unsupportedReason = groupReason({ ...cur, variants });
+    return replace({ ...cur, variants, supported: !unsupportedReason, unsupportedReason });
   });
 }
 
