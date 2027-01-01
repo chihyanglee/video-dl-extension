@@ -69,6 +69,10 @@ download button, never partly downloaded (one gap: §5).
 Removing a row, or clearing the list, never touches saved files. A removed video
 is listed again only if the page requests it again.
 
+Clearing the list can be undone for 5 seconds. Until then the cleared rows are
+kept, out of the list and out of the badge's count; after that the service
+worker removes them, whether or not the panel is still open.
+
 ### Requesting a page's media
 Every request the extension makes for a page's media (detection, download,
 thumbnail, preview) is made the way the page made it (`src/shared/request.ts`):
@@ -136,7 +140,8 @@ thumbnail, preview) is made the way the page made it (`src/shared/request.ts`):
   hostname of the stream or file URL, or `video` if it has none.
 - Extension: a direct file keeps its own (`.mp4` if its URL has none); HLS and
   DASH are `.mp4`.
-- The row shows exactly the name that will be saved.
+- The row shows exactly the name that will be saved: a name counts from the
+  moment it is typed, also for a download started right after.
 - Name collisions are left to Chrome, which adds a number.
 
 ---

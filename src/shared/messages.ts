@@ -13,6 +13,9 @@ export type Message =
   // side panel -> service worker
   | { type: 'RENAME_DETECTION'; tabId: number; id: StreamId; name: string }
   | { type: 'DISMISS_DETECTION'; tabId: number; id: StreamId }
+  // "Clear list": these rows go when the undo window closes, unless undone first.
+  | { type: 'CLEAR_DETECTIONS'; tabId: number; ids: StreamId[] }
+  | { type: 'UNDO_CLEAR'; tabId: number }
   // `detection` is the snapshot kept in the job's record.
   | { type: 'START_DOWNLOAD'; job: DownloadJob; detection: Detection }
   | { type: 'CLEAR_JOBS'; detectionId?: StreamId } // finished records only

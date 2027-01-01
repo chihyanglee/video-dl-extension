@@ -167,7 +167,6 @@ video-dl-extension/
       ├─ App.tsx              # layout: header, Downloads section, Detected list
       ├─ useDetections.ts     # active tab + its live detection list
       ├─ useJobs.ts           # download jobs (stored records + the panel's own)
-      ├─ usePendingClear.ts   # "clear list" with undo
       ├─ StreamRow.tsx        # row: name, quality, download, progress, errors
       ├─ format.ts            # row text: durations, sizes, job status, error messages
       ├─ plan.ts              # saved file name + the job to send for a detection
@@ -273,7 +272,9 @@ Chrome (`CHROME_PATH` overrides the lookup) and `ffmpeg` + `ffprobe` on PATH.
 | `sw-stop` | the service worker is stopped mid-job: the job still ends right |
 | `panel-close` | the panel goes away mid-thumbnail without leaving a `Referer` rule |
 | `reopen` | the panel is reopened mid-job, on another page: the job is listed, can be cancelled, and ends right with the panel closed |
-| `clear-undo` | "clear list" hides rows until its undo window closes: undo keeps them, expiry dismisses them |
+| `clear-undo` | "clear list" hides rows until its undo window closes: undo keeps them, expiry dismisses them, also with the panel closed or the service worker stopped in between |
+| `rename-race` | a name is typed and Download pressed at once: the file and the job's record get the typed name |
+| `group-pick` | X/Twitter loose renditions in one row: the quality that was started stays the one named when a higher one is listed |
 | `big` (opt-in) | a 2.2 GB stream (`E2E_BIG_GB` to change): cancel mid-remux with a job queued behind it, then a full download with the service worker stopped half-way |
 
 Cases also check that the offscreen document closed itself and that no

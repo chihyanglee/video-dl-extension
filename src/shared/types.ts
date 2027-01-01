@@ -41,10 +41,16 @@ export interface Detection {
   headers: CapturedHeaders;
   customName?: string; // user-edited base filename (no extension)
   detectedAt: number;
+  // "Clear list": when the row was cleared (ms). It stays stored, but unlisted,
+  // until the undo window closes (background/store.ts).
+  clearedAt?: number;
   // Demuxed audio for the whole group when synthesized from loose sub-playlists
   // (no master observed); muxed in at download. Per-variant audioUrl wins.
   audioUrl?: string;
 }
+
+/** False for a row that "clear list" took out and that is only waiting out its undo window. */
+export const isListed = (d: Pick<Detection, 'clearedAt'>): boolean => d.clearedAt === undefined;
 
 // What to download, per source type. All of them run in the offscreen document;
 // only HLS + DASH go through ffmpeg.

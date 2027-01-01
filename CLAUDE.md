@@ -50,7 +50,11 @@ Needs Node ≥ 22.12 (vitest 5). Load `dist/` as an unpacked extension at
   dies mid-job), `sw-stop` (the service worker is stopped mid-job), `panel-close`
   (the panel goes away mid-thumbnail), `reopen` (the panel is reopened mid-job,
   on another page: the job is listed, cancellable, and ends right with the panel
-  closed), `clear-undo` ("clear list" hides rows until its undo window closes).
+  closed), `clear-undo` ("clear list" hides rows until its undo window closes,
+  also with the panel closed or the service worker stopped inside it),
+  `rename-race` (a name is typed and Download pressed before the rename is
+  stored), `group-pick` (X/Twitter loose renditions: the quality that was
+  started stays the one named when the list is re-sorted).
   Cases check that the offscreen document closed and that no Referer rule or job
   file is left behind. It needs Chrome and `ffmpeg` + `ffprobe` on PATH.
   Puppeteer starts every new target paused and sometimes never lets a restarted
@@ -76,7 +80,10 @@ mid-download, so it holds **no state in memory** and does no heavy work.
 - `classify.ts` — candidate → `Detection`: re-fetch + parse the manifest, decide
   `supported`, de-duplicate. One `classify*` function per kind.
 - `store.ts` — the per-tab `Detection[]` in `chrome.storage.session`. The only
-  writer; every write is one atomic `mutateDetections`.
+  writer; every write is one atomic `mutateDetections`. Also "clear list" with
+  undo: cleared rows stay stored, marked `clearedAt`, and are removed when the
+  undo window closes. The wait is a timer, so it is taken up again from the
+  marks at worker start (`resumeClears`).
 - `jobs.ts` — download job records (`JobRecord`) in `chrome.storage.session`.
   The only writer; every write is one atomic `mutateJob`. Also the rules on a
   record: the first end wins, and which jobs are dead without an offscreen
@@ -97,16 +104,20 @@ closes itself when its queue is empty.
   `mux-worker.ts`, which runs ffmpeg.wasm on the job's files directly.
 
 **`src/sidepanel/` — React UI.**
-- `App.tsx` — layout: header buttons, Downloads section, Detected list.
-  `usePendingClear.ts` — "clear list" with undo: rows are hidden, and dismissed
-  only when the undo window closes.
-- `useDetections.ts` — active tab + its live detection list.
+- `App.tsx` — layout: header buttons, Downloads section, Detected list. "Clear
+  list" and its undo only ask the service worker; a row marked `clearedAt` is
+  left out (`isListed`), here and in the badge.
+- `useDetections.ts` — active tab + its live detection list, under the names
+  typed in this panel that the store doesn't show yet (`useTypedNames`).
 - `useJobs.ts` — download jobs: the stored records overlaid with the panel's
   own entries; start / cancel / clear; asks the service worker to check on jobs
   when the offscreen document is gone.
 - `plan.ts` — what a download is called (base name + extension) and the
   `DownloadJob` for a detection and variant. The row and `useJobs.start` share
-  it, so the row shows exactly the name that gets saved.
+  it, so the row shows exactly the name that gets saved. A typed name counts
+  at once (`named`), before its rename is back from the service worker. Also
+  what a row remembers a chosen quality by (`variantKey`: never its place in
+  the list, which is re-sorted as renditions are detected).
 - `StreamRow.tsx` — one row; its text comes from `format.ts` (durations,
   sizes, job status, error messages). `Thumb.tsx` — poster frame + preview
   (hover, click or keyboard); `HoverPreview.tsx` — the mini-player.
@@ -284,7 +295,9 @@ real owner.
   a row. In the harness they are all in one block (`row()`, `inRow()` and the
   panel actions after them), so a change to one is made there: `.row`;
   `input.name` (its `title` ends with the manifest URL); `.phase[data-phase]`
-  (the raw `JobPhase`, present only while a job runs); `.saved`; `.err`;
+  (the raw `JobPhase`, present only while a job runs; its text ends with
+  ` · <quality>` when the row knows which is downloading);
+  `select[aria-label="Quality"]` (the selected option's text); `.saved`; `.err`;
   `button.dl` (the first one starts the download); `.progress button` (cancel,
   one click); `.thumb img`; `.link-btn` (only "Clear finished": the harness
   clicks every one); `header .banner button` (Undo); and the `aria-label`s

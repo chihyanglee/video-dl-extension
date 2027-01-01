@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Detection, Variant } from '../shared/types';
-import { baseName, outExtension, planJob } from './plan';
+import { baseName, named, namesInFlight, outExtension, pickedVariant, planJob, variantKey, withTypedNames } from './plan';
 
 const det = (extra: Partial<Detection> = {}): Detection => ({
   id: 'd',
@@ -118,5 +118,93 @@ describe('planJob', () => {
       filename: 'A page.mp4',
       ...expected,
     });
+  });
+});
+
+describe('named', () => {
+  it.each<[string, Partial<Detection>, string, string | undefined]>([
+    ['a new name', {}, 'mine', 'mine'],
+    ['a new name, made safe', {}, ' S01/E02 ', 'S01_E02'],
+    ['another name than the one it has', { customName: 'mine' }, 'yours', 'yours'],
+    ['nothing: the name it had stays', { customName: 'mine' }, '   ', 'mine'],
+  ])('%s', (_, extra, typed, expected) => {
+    expect(named(det(extra), typed).customName).toBe(expected);
+  });
+
+  it('is the detection itself when the name typed is the one it has', () => {
+    const mine = det({ customName: 'mine' });
+    expect(named(mine, 'mine')).toBe(mine);
+    expect(named(mine, ' mine ')).toBe(mine);
+    const untitled = det();
+    expect(named(untitled, 'A page')).toBe(untitled);
+    expect(named(untitled, '')).toBe(untitled);
+  });
+
+  // A title cut at the length limit may end in a space, which typing could not produce.
+  it('leaves alone a name that was not touched', () => {
+    const cut = det({ pageTitle: `${'x'.repeat(119)} y` });
+    expect(named(cut, baseName(cut))).toBe(cut);
+  });
+
+  it('names the job before the store has the rename', () => {
+    expect(planJob(named(det(), 'mine'), undefined, 'j').filename).toBe('mine.mp4');
+  });
+});
+
+describe('pickedVariant', () => {
+  const rendition = (url: string, extra: Partial<Variant> = {}): Variant => ({ url, bandwidth: 0, ...extra });
+  const low = rendition('https://cdn.example/480.m3u8', { height: 480 });
+  const high = rendition('https://cdn.example/720.m3u8', { height: 720 });
+
+  it('is the same rendition wherever it is in the list', () => {
+    const key = variantKey(low);
+    expect(pickedVariant([low], key)).toBe(low);
+    expect(pickedVariant([high, low], key)).toBe(low); // a higher one was listed since
+  });
+
+  it('is nothing when nothing was picked, or the rendition is gone', () => {
+    expect(pickedVariant([high, low], undefined)).toBeUndefined();
+    expect(pickedVariant([high], variantKey(low))).toBeUndefined();
+  });
+
+  it('tells DASH representations apart, which share the manifest URL', () => {
+    const a = rendition('https://cdn.example/m.mpd', { repId: 'v1' });
+    const b = rendition('https://cdn.example/m.mpd', { repId: 'v2' });
+    expect(pickedVariant([a, b], variantKey(b))).toBe(b);
+  });
+
+  it('tells apart one playlist listed with two audio tracks', () => {
+    const stereo = rendition('https://cdn.example/720.m3u8', { audioUrl: 'https://cdn.example/stereo.m3u8' });
+    const surround = rendition('https://cdn.example/720.m3u8', { audioUrl: 'https://cdn.example/surround.m3u8' });
+    expect(pickedVariant([stereo, surround], variantKey(surround))).toBe(surround);
+  });
+});
+
+describe('names typed before the store has them', () => {
+  const a = det({ id: 'a' });
+  const b = det({ id: 'b', customName: 'old' });
+
+  it('shows a typed name over what is stored', () => {
+    expect(withTypedNames([a, b], { b: 'new' })).toEqual([a, { ...b, customName: 'new' }]);
+  });
+
+  it('leaves the other rows as they are', () => {
+    expect(withTypedNames([a, b], { b: 'new' })[0]).toBe(a);
+    const stored = [a, b];
+    expect(withTypedNames(stored, {})).toBe(stored);
+  });
+
+  it('keeps a name until the store has it', () => {
+    const typed = { b: 'new' };
+    expect(namesInFlight([a, b], typed)).toBe(typed);
+    expect(namesInFlight([a, { ...b, customName: 'new' }], typed)).toEqual({});
+  });
+
+  it('keeps the latest name while an earlier rename arrives', () => {
+    expect(namesInFlight([{ ...b, customName: 'first' }], { b: 'second' })).toEqual({ b: 'second' });
+  });
+
+  it('forgets the name of a row the list no longer has', () => {
+    expect(namesInFlight([a], { b: 'new' })).toEqual({});
   });
 });

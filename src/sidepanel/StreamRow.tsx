@@ -12,7 +12,7 @@ import {
   variantLabel,
 } from './format';
 import { Icon } from './icons';
-import { baseName, outExtension, sanitizeName } from './plan';
+import { baseName, named, outExtension, pickedVariant, variantKey } from './plan';
 import { Thumb } from './Thumb';
 
 interface Props {
@@ -26,8 +26,8 @@ interface Props {
 }
 
 // A row remounts when it moves between Detected and Downloads, so the chosen
-// quality has to live outside it.
-const picks = new Map<string, number>();
+// quality has to live outside it: detection id → `variantKey`.
+const picks = new Map<string, string>();
 
 export function StreamRow({
   detection,
@@ -38,11 +38,12 @@ export function StreamRow({
   onRename,
   onDismiss,
 }: Props) {
-  const [selected, setSelected] = useState(() => picks.get(detection.id) ?? 0); // variant index
+  const [selected, setSelected] = useState(() => picks.get(detection.id));
   const [name, setName] = useState(() => baseName(detection));
 
   const { supported, variants, kind } = detection;
-  const variant: Variant | undefined = variants[selected] ?? variants[0];
+  const picked = pickedVariant(variants, selected);
+  const variant: Variant | undefined = picked ?? variants[0];
   const active = !!progress && !isTerminal(progress.phase);
   const phase = progress?.phase;
   const kindLabel = kind === 'dash' ? 'DASH' : kind === 'file' ? 'FILE' : 'HLS';
@@ -50,28 +51,28 @@ export function StreamRow({
   const duration = formatDuration(detection.durationSec);
   const size = detection.bytes ? formatBytes(detection.bytes) : variant ? formatEstimate(detection, variant) : '';
 
-  const commitName = () => {
-    const current = baseName(detection);
-    // Untouched: not re-sanitised, as a name cut at the length limit may end in a space.
-    if (name === current) return;
-    const clean = sanitizeName(name);
-    setName(clean || current); // show what will be saved; empty → revert
-    if (clean && clean !== current) onRename(detection, clean);
+  /** Take what is typed as the name. Returns the detection under it. */
+  const commitName = (): Detection => {
+    const renamed = named(detection, name);
+    const saved = baseName(renamed);
+    setName(saved); // show what will be saved; empty → revert
+    if (renamed !== detection) onRename(detection, saved);
+    return renamed;
   };
 
-  const pick = (index: number) => {
-    picks.set(detection.id, index);
-    setSelected(index);
+  const pick = (key: string) => {
+    picks.set(detection.id, key);
+    setSelected(key);
   };
   const download = () => {
-    pick(selected);
-    onDownload(detection, variant);
+    if (variant) pick(variantKey(variant));
+    // Under the name in the row, which the store may not have yet.
+    onDownload(commitName(), variant);
   };
 
   const renderProgress = (p: JobProgress) => {
     // No remembered pick means the panel didn't start this job: don't guess its quality.
-    const started = picks.has(detection.id) && variants.length > 1 && variant;
-    const quality = started ? variantLabel(started) : undefined;
+    const quality = picked && variants.length > 1 ? variantLabel(picked) : undefined;
     const busy = isIndeterminate(p, kind);
     return (
       <div className="progress">
@@ -107,11 +108,15 @@ export function StreamRow({
     <>
       <div className="actions">
         {variants.length > 1 && (
-          <select aria-label="Quality" value={selected} onChange={(e) => pick(Number(e.target.value))}>
+          <select
+            aria-label="Quality"
+            value={variant && variantKey(variant)}
+            onChange={(e) => pick(e.target.value)}
+          >
             {variants.map((v, i) => {
               const estimate = formatEstimate(detection, v);
               return (
-                <option key={i} value={i}>
+                <option key={i} value={variantKey(v)}>
                   {variantLabel(v)}
                   {estimate && ` · ${estimate}`}
                 </option>

@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { detectionsKey } from '../shared/storage';
-import type { Detection } from '../shared/types';
+import type { Detection, StreamId } from '../shared/types';
+import { namesInFlight, withTypedNames } from './plan';
 
 /** The active tab of the window this panel lives in (null until known). */
 export function useActiveTab(): number | null {
@@ -52,4 +53,16 @@ export function useDetections(tabId: number | null): Detection[] {
   }, [tabId]);
 
   return detections;
+}
+
+/**
+ * The stored list under the names typed in this panel that the store doesn't
+ * show yet (plan.ts), and the function that takes a typed name.
+ */
+export function useTypedNames(stored: Detection[]): [Detection[], (id: StreamId, name: string) => void] {
+  const [typed, setTyped] = useState<Record<StreamId, string>>({});
+  useEffect(() => setTyped((prev) => namesInFlight(stored, prev)), [stored]);
+  const detections = useMemo(() => withTypedNames(stored, typed), [stored, typed]);
+  const typeName = useCallback((id: StreamId, name: string) => setTyped((prev) => ({ ...prev, [id]: name })), []);
+  return [detections, typeName];
 }
