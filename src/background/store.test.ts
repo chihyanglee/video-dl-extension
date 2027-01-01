@@ -1,7 +1,17 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
 import type { Detection } from '../shared/types';
 import { installFakeBrowser } from '../testing/fakeBrowser';
-import { clearTab, getDetections, mutateDetections, patchDetection, removeDetection } from './store';
+import {
+  UNDO_MS,
+  clearDetections,
+  clearTab,
+  getDetections,
+  mutateDetections,
+  patchDetection,
+  removeDetection,
+  resumeClears,
+  undoClear,
+} from './store';
 
 let data: Record<string, unknown>;
 
@@ -65,5 +75,101 @@ describe('patchDetection / removeDetection / clearTab', () => {
     expect(await clearTab(4)).toBe(true);
     expect(await clearTab(4)).toBe(false);
     expect(data).toEqual({});
+  });
+});
+
+describe('clear list', () => {
+  const TAB = 5;
+  /** Each row's clearedAt, once every write queued for the tab has been made. */
+  const cleared = async () => {
+    await mutateDetections(TAB, () => null);
+    return Object.fromEntries((await getDetections(TAB)).map((d) => [d.id, d.clearedAt]));
+  };
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000);
+    await mutateDetections(TAB, () => [det('a', TAB), det('b', TAB), det('c', TAB)]);
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it('marks the cleared rows, and leaves the others', async () => {
+    await clearDetections(TAB, ['a', 'b']);
+    expect(await cleared()).toEqual({ a: 1_000, b: 1_000, c: undefined });
+  });
+
+  it('changes nothing for rows the tab no longer has', async () => {
+    await clearDetections(TAB, ['zz']);
+    expect(await cleared()).toEqual({ a: undefined, b: undefined, c: undefined });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('removes them when the undo window closes, and not before', async () => {
+    await clearDetections(TAB, ['a', 'b']);
+    await vi.advanceTimersByTimeAsync(UNDO_MS - 1);
+    expect(Object.keys(await cleared())).toEqual(['a', 'b', 'c']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await cleared()).toEqual({ c: undefined });
+  });
+
+  it('removes them in one write', async () => {
+    await clearDetections(TAB, ['a', 'b', 'c']);
+    const writes: unknown[] = [];
+    chrome.storage.session.onChanged.addListener((changes) => writes.push(changes));
+    await vi.advanceTimersByTimeAsync(UNDO_MS);
+    await cleared();
+    expect(writes).toHaveLength(1);
+    expect(data).toEqual({});
+  });
+
+  it('brings them back on undo, for good', async () => {
+    await clearDetections(TAB, ['a', 'b']);
+    await undoClear(TAB);
+    expect(await cleared()).toEqual({ a: undefined, b: undefined, c: undefined });
+    await vi.advanceTimersByTimeAsync(UNDO_MS);
+    expect(Object.keys(await cleared())).toEqual(['a', 'b', 'c']);
+  });
+
+  it('gives rows cleared again after an undo a whole window of their own', async () => {
+    await clearDetections(TAB, ['a']);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await undoClear(TAB);
+    await clearDetections(TAB, ['a']);
+    await vi.advanceTimersByTimeAsync(UNDO_MS - 1); // the first clear's time is long up
+    expect(await cleared()).toEqual({ a: 3_000, b: undefined, c: undefined });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(Object.keys(await cleared())).toEqual(['b', 'c']);
+  });
+
+  it("ends an earlier clear's window with the next clear", async () => {
+    await clearDetections(TAB, ['a']);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await clearDetections(TAB, ['b']);
+    expect(await cleared()).toEqual({ b: 2_000, c: undefined });
+    await undoClear(TAB);
+    expect(await cleared()).toEqual({ b: undefined, c: undefined });
+  });
+
+  // The wait is a timer, which a stopped service worker loses: all it leaves is the mark.
+  const leftWaiting = (id: string, clearedAt: number) =>
+    mutateDetections(TAB, (list) => list.map((d) => (d.id === id ? { ...d, clearedAt } : d)));
+
+  it('is finished by a service worker started after the window closed', async () => {
+    await leftWaiting('a', 1_000);
+    await vi.advanceTimersByTimeAsync(UNDO_MS * 2);
+    expect(await cleared()).toEqual({ a: 1_000, b: undefined, c: undefined });
+    await resumeClears();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(Object.keys(await cleared())).toEqual(['b', 'c']);
+  });
+
+  it('is waited out by a service worker started inside the window', async () => {
+    await leftWaiting('a', 1_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await resumeClears();
+    await vi.advanceTimersByTimeAsync(UNDO_MS - 2_000 - 1);
+    expect(Object.keys(await cleared())).toEqual(['a', 'b', 'c']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(Object.keys(await cleared())).toEqual(['b', 'c']);
   });
 });

@@ -1,10 +1,10 @@
 import { onMessage, type Reply } from '../shared/messages';
 import { tabIdOfDetectionsKey } from '../shared/storage';
-import type { Detection } from '../shared/types';
+import { isListed, type Detection } from '../shared/types';
 import { registerDetection } from './detect';
 import { clearJobs, renameJob } from './jobs';
 import { checkJobs, downloadEnded, jobProgress, removeAllJobFiles, saveJobOutput, startJob } from './lifecycle';
-import { clearTab, patchDetection, removeDetection } from './store';
+import { clearDetections, clearTab, patchDetection, removeDetection, resumeClears, undoClear } from './store';
 
 // The service worker. Chrome kills it after ~30 s idle — even mid-download,
 // since a long remux sends no messages — so it keeps NO job state in memory:
@@ -29,6 +29,8 @@ chrome.tabs.onRemoved.addListener((tabId) => void clearTab(tabId));
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.url) void clearTab(tabId); // new top-level navigation
 });
+// A "clear list" still in its undo window was being timed by the worker before this one.
+void resumeClears();
 
 // --- Badge: number of downloadable detections, straight from the store ---
 void chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
@@ -38,7 +40,7 @@ chrome.storage.session.onChanged.addListener((changes) => {
     const tabId = tabIdOfDetectionsKey(key);
     if (tabId === undefined) continue;
     const list = (change.newValue as Detection[] | undefined) ?? [];
-    const n = list.filter((d) => d.supported).length;
+    const n = list.filter((d) => d.supported && isListed(d)).length;
     chrome.action.setBadgeText({ tabId, text: n ? String(n) : '' }).catch(() => void 0); // tab already closed
   }
 });
@@ -62,6 +64,12 @@ onMessage((msg) => {
 
     case 'DISMISS_DETECTION':
       return removeDetection(msg.tabId, msg.id).then(ok);
+
+    case 'CLEAR_DETECTIONS':
+      return clearDetections(msg.tabId, msg.ids).then(ok);
+
+    case 'UNDO_CLEAR':
+      return undoClear(msg.tabId).then(ok);
 
     case 'START_DOWNLOAD':
       return startJob(msg.job, msg.detection).then(ok);

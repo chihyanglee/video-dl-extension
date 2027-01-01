@@ -1,12 +1,11 @@
 import { useEffect, useState } from 'react';
 import { send } from '../shared/messages';
 import { PAUSE_KEY } from '../shared/storage';
-import { isTerminal, type Detection } from '../shared/types';
+import { isListed, isTerminal, type Detection } from '../shared/types';
 import { Icon } from './icons';
 import { StreamRow } from './StreamRow';
-import { useActiveTab, useDetections } from './useDetections';
+import { useActiveTab, useDetections, useTypedNames } from './useDetections';
 import { useJobs } from './useJobs';
-import { usePendingClear } from './usePendingClear';
 
 /** The detection-pause flag: kept in storage.local, obeyed by the service worker. */
 function usePaused(): [boolean, (next: boolean) => void] {
@@ -24,11 +23,13 @@ function usePaused(): [boolean, (next: boolean) => void] {
 
 export function App() {
   const tabId = useActiveTab();
-  const detections = useDetections(tabId);
+  const [detections, typeName] = useTypedNames(useDetections(tabId));
   const { jobs, start, cancel, clear, rename } = useJobs();
   const [paused, setPaused] = usePaused();
   const [dev, setDev] = useState<boolean>(() => localStorage.getItem('dev') === '1');
-  const { isHidden, hiddenCount, clearRows, undo } = usePendingClear(tabId, detections);
+  // "Clear list" can be undone for a few seconds: until then the service worker
+  // keeps the cleared rows in the list, marked, and removes them itself.
+  const clearedCount = detections.filter((d) => !isListed(d)).length;
 
   const isActive = (d: Detection): boolean => {
     const phase = jobs[d.id]?.progress.phase;
@@ -49,11 +50,11 @@ export function App() {
   const finishedCount = downloads.filter((d) => !isActive(d)).length;
 
   // Detected list: whatever isn't already shown under Downloads.
-  const detected = detections.filter((d) => !inDownloads.has(d.id) && !isHidden(d)).sort(order);
+  const detected = detections.filter((d) => !inDownloads.has(d.id) && isListed(d)).sort(order);
   const supported = detected.filter((d) => d.supported);
   const unsupported = detected.filter((d) => !d.supported);
   // Matches the toolbar badge: includes the rows that moved to Downloads.
-  const found = detections.filter((d) => d.supported && !isHidden(d)).length;
+  const found = detections.filter((d) => d.supported && isListed(d)).length;
 
   const row = (d: Detection, onDismiss: (det: Detection) => void) => (
     <StreamRow
@@ -64,6 +65,7 @@ export function App() {
       onDownload={start}
       onCancel={cancel}
       onRename={(det, name) => {
+        typeName(det.id, name);
         // det.tabId, not the active tab: a Downloads row may belong to another tab.
         void send({ type: 'RENAME_DETECTION', tabId: det.tabId, id: det.id, name });
         rename(det.id, name);
@@ -99,7 +101,9 @@ export function App() {
               title="Clear the list"
               aria-label="Clear detected list"
               disabled={tabId == null || detected.length === 0}
-              onClick={() => clearRows(detected)}
+              onClick={() => {
+                if (tabId != null) void send({ type: 'CLEAR_DETECTIONS', tabId, ids: detected.map((d) => d.id) });
+              }}
             >
               <Icon name="trash" />
             </button>
@@ -119,12 +123,12 @@ export function App() {
           </div>
         </div>
         {/* In the header so Undo stays in reach however far the list is scrolled. */}
-        {hiddenCount > 0 && (
+        {tabId != null && clearedCount > 0 && (
           <div className="banner" role="status">
             <span>
-              Cleared {hiddenCount} {hiddenCount === 1 ? 'video' : 'videos'}
+              Cleared {clearedCount} {clearedCount === 1 ? 'video' : 'videos'}
             </span>
-            <button className="text-icon-btn" onClick={undo}>
+            <button className="text-icon-btn" onClick={() => void send({ type: 'UNDO_CLEAR', tabId })}>
               <Icon name="undo" size={14} />
               Undo
             </button>

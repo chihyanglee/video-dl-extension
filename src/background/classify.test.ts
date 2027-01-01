@@ -297,7 +297,14 @@ describe('X/Twitter renditions', () => {
     expect(await rows()).toMatchObject([{ manifestUrl: X_MASTER, customName: 'mine' }]);
   });
 
-  // detectedAt orders the list, and with the id it is what a pending "clear list" hides.
+  it('keeps a cleared row cleared when a real master replaces the renditions', async () => {
+    await see(X_360);
+    await patchDetection(1, (await rows())[0].id, { clearedAt: 1_000 });
+    await see(X_MASTER);
+    expect(await rows()).toMatchObject([{ manifestUrl: X_MASTER, clearedAt: 1_000 }]);
+  });
+
+  // detectedAt orders the list.
   it('keeps the time the row was first listed when a real master replaces the renditions', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(1_000);
